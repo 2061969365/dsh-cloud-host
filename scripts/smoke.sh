@@ -41,7 +41,13 @@ echo "token captured (len ${#TOKEN})"
 
 test "$(curl -s -o gate.html -w '%{http_code}' "$BASE/")" = "200"
 grep -q 'DSH 云小主机' gate.html
-echo "gate page ok"
+if grep -q "$TOKEN" gate.html; then
+  echo "public gate leaks the launch token"
+  exit 1
+fi
+test "$(curl -s "$BASE/__host" | grep -c '需要控制令牌')" -ge 1
+test "$(curl -s "$BASE/?token=wrong" | grep -c '令牌无效')" -ge 1
+echo "gate page ok (no token leak)"
 
 test "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/?token=$TOKEN")" = "303"
 curl -s -c jar -o /dev/null "$BASE/?token=$TOKEN"

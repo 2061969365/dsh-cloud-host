@@ -683,25 +683,45 @@ function startGuards() {
   setInterval(() => sample().catch(() => {}), 5 * 60_000).unref();
 }
 
-function gatePage(req, res) {
-  const host = req.headers.host || `127.0.0.1:${CONFIG.publicPort}`;
-  const link = state.token ? `http://${host}/?token=${encodeURIComponent(state.token)}` : '';
-  const control = state.token ? `http://${host}/__host?token=${encodeURIComponent(state.token)}` : '';
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+}
+
+function gatePage(req, res, message = '') {
   const body = `
 <main>
   <h1>DSH 云小主机</h1>
-  <p class="hint">这个端口只服务 DeepSeek Harness。首次进入需要启动令牌。</p>
-  ${link ? `<p><a class="btn" href="${link}">带令牌进入 DSH</a></p><p class="mono">${link}</p>` : '<p class="warn">DSH 尚未就绪，请查看面板控制台日志。</p>'}
-  ${control ? `<p><a href="${control}">打开小主机控制台</a></p>` : ''}
-  <p class="hint">令牌随 DSH 重启更新，最新地址以面板控制台输出为准。</p>
+  <p class="hint">这个端口只服务 DeepSeek Harness。启动令牌只显示在翼龙面板控制台，不在公网页面公开。</p>
+  <form method="get" action="/" class="row">
+    <input name="token" placeholder="粘贴控制台里的 token" autocomplete="off" spellcheck="false">
+    <button class="primary" type="submit">进入 DSH</button>
+  </form>
+  ${message ? `<p class="warn">${escapeHtml(message)}</p>` : ''}
+  <p class="hint">在面板控制台找到 <span class="mono">打开: http://&lt;节点IP&gt;:端口/?token=...</span> 这一行；token 随 DSH 重启更新。</p>
+  <p class="hint">控制台入口：<span class="mono">/__host?token=...</span></p>
 </main>`;
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
   res.end(shell('DSH 云小主机', body));
 }
 
+function controlLogin(req, res, message = '') {
+  const body = `
+<main>
+  <h1>DSH 云小主机控制台</h1>
+  <p class="hint">需要控制令牌（与 DSH 启动令牌相同，见面板控制台）。</p>
+  <form method="get" action="/__host" class="row">
+    <input name="token" placeholder="粘贴 token" autocomplete="off" spellcheck="false">
+    <button class="primary" type="submit">进入控制台</button>
+  </form>
+  ${message ? `<p class="warn">${escapeHtml(message)}</p>` : ''}
+</main>`;
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(shell('DSH 云小主机控制台', body));
+}
+
 function shell(title, body, script = '') {
   return `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
 <title>${title}</title>
 <style>
 :root{color-scheme:dark}
@@ -724,6 +744,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .card b{display:block;font-size:11px;color:#76808f;font-weight:600;text-transform:uppercase;letter-spacing:.6px}
 .card span{font-size:15px}
 pre{margin:14px 0 0;padding:12px;height:320px;overflow:auto;background:#0d1119;border:1px solid #1f2633;border-radius:10px;font:12px/1.55 ui-monospace,Consolas,monospace;color:#a9b4c4;white-space:pre-wrap}
+input{flex:1;min-width:240px;padding:9px 12px;border-radius:8px;border:1px solid #2a3140;background:#0d1119;color:#d7dce5;font:13px ui-monospace,Consolas,monospace}
+input:focus{outline:none;border-color:#2f6bff}
 </style></head>
 <body>${body}${script ? `<script>${script}</script>` : ''}</body></html>`;
 }
@@ -854,8 +876,8 @@ async function handleControl(req, res, url) {
   }
   const authed = isAuthed(req, url);
   if (!authed) {
-    if (url.pathname === '/__host' && !url.searchParams.get('token')) {
-      return gatePage(req, res);
+    if (url.pathname === '/__host' || url.pathname === '/__host/') {
+      return controlLogin(req, res, url.searchParams.has('token') ? '令牌无效或已随 DSH 重启更新' : '');
     }
     return json(res, 401, { ok: false, error: '需要控制令牌：/__host?token=...' });
   }
@@ -986,9 +1008,12 @@ function handleRequest(req, res) {
     });
   }
   if (url.pathname === '/' || url.pathname === '/index.html') {
-    const hasToken = url.searchParams.has('token');
+    const tokenParam = url.searchParams.get('token');
     const hasCookie = Boolean(req.headers.cookie);
-    if (!hasToken && !hasCookie) {
+    if (tokenParam) {
+      if (!state.token) return gatePage(req, res, 'DSH 尚未就绪，请稍后刷新');
+      if (!safeEqual(tokenParam, state.token)) return gatePage(req, res, '令牌无效或已随 DSH 重启更新');
+    } else if (!hasCookie) {
       if (CONFIG.openGate && state.token) {
         res.writeHead(302, { location: `/?token=${encodeURIComponent(state.token)}`, 'cache-control': 'no-store' });
         return res.end();
