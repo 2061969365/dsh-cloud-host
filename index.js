@@ -1027,6 +1027,11 @@ async function main() {
     removeEmptyDirs: false,
   });
   await pruneSubprocessSpill({ files: 0, bytes: 0, removeEmptyDirs: true });
+
+  state.lastDisks = await diskSample();
+  const initialFree = state.lastDisks.map((row) => row.freeMb).filter((value) => value !== null);
+  state.lastFreeMb = initialFree.length ? Math.min(...initialFree) : null;
+  state.lastTempMb = await dirSizeMb(CONFIG.tmpDir);
   const server = http.createServer(handleRequest);
   server.on('upgrade', proxyUpgrade);
   server.requestTimeout = 0;
