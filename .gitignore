@@ -1,0 +1,10 @@
+node_modules/
+.dsh-home/
+.dsh-work/
+host.log
+gate.html
+index.html
+status.json
+cleanup.json
+jar
+*.tmp

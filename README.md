@@ -1,0 +1,102 @@
+# dsh-cloud-host
+
+在**翼龙面板（Pterodactyl）单公网端口**小主机上托管 DeepSeek Harness `dsh web` 的启动入口。
+
+```
+公网 0.0.0.0:$SERVER_PORT  →  Node 网关 (index.js)  →  127.0.0.1:<内部端口>  dsh web
+```
+
+`dsh web` 拒绝绑定 `0.0.0.0`（只接受具体网卡地址），所以不能把它直接暴露到公网端口。
+这个网关自己监听公网端口，把 HTTP 与 `/api/remote.mux` 的 WebSocket 原样转发给 loopback 上的 DSH，
+并重写 `Host` / `Origin` / `Referer`，让 DSH 的 Host 信任栅栏放行。
+
+## 特性
+
+- **单端口**：面板只分配一个端口即可，DSH 内部端口自动选空闲（默认 18787 起）。
+- **零依赖**：只用 Node 内置模块；首次启动可自动 `npm install @deepseek-ai/dsh`。
+- **令牌入口**：控制台打印带 launch token 的地址；`/` 无令牌时显示引导页而不是 401。
+- **小主机控制台**：`/__host` 查看状态、启动/停止/重启、实时日志、手动清理。
+- **资源护栏**：内存 25GB / 磁盘 25GB 软限制；RSS 超 95% 自动重启；定时清理临时文件。
+- **适配翼龙**：读 `SERVER_PORT`；`DSH_HOME=/home/container/.dsh` 持久化；响应 `SIGTERM` 与控制台 `stop`。
+
+## 部署
+
+1. 面板新建 **Node.js** egg（建议 Node **24**，DSH 要求 `>=24.9.0`），分配 **1 个公网端口**。
+2. 服务器限制：**Memory 25600 MB**、**Disk 25600 MB**（25GB）。
+3. 把 `index.js` 上传到 `/home/container`，Startup Command 设为：
+
+   ```
+   node index.js
+   ```
+
+4. 首次启动会自动安装 DSH（`DSH_AUTO_INSTALL=1`，默认开启）。想自己管理依赖时设 `DSH_AUTO_INSTALL=0`
+   并在 `/home/container` 里 `npm install @deepseek-ai/dsh`。
+5. 控制台出现：
+
+   ```
+   [host] 打开: http://<节点IP>:<端口>/?token=...
+   [host] 控制台: http://<节点IP>:<端口>/__host?token=...
+   ```
+
+   浏览器打开第一条进入 DSH；cookie 会记住登录。**token 随 DSH 重启变化**，以控制台最新输出为准。
+   地址同时写入 `$DSH_HOME/web-url.txt`（0600）。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `SERVER_PORT` / `PORT` | `8080` | 公网监听端口（翼龙自动注入 `SERVER_PORT`） |
+| `BIND_ADDR` | `0.0.0.0` | 网关绑定地址 |
+| `DSH_INTERNAL_PORT` | `18787` | DSH 内部端口起点，占用则顺延 |
+| `DSH_HOME` | `$HOME/.dsh` | DSH 状态目录（持久化） |
+| `DSH_WORKSPACE` | `$HOME` | DSH 工作区 |
+| `DSH_BIN` | 自动探测 | 指定 `@deepseek-ai/dsh/lib/bin.js` |
+| `DSH_NODE_BIN` | `process.execPath` | 用指定 Node 跑 DSH |
+| `DSH_AUTO_INSTALL` | `1` | 找不到 DSH 时自动 npm 安装 |
+| `DSH_VERSION` | `latest` | 自动安装的版本 |
+| `MEM_LIMIT_MB` | `SERVER_MEMORY` / `25600` | 内存软限制，DSH 堆上限取其 75% |
+| `DISK_LIMIT_MB` | `25600` | 磁盘软限制 |
+| `CLEAN_INTERVAL_MIN` | `30` | 定时清理间隔 |
+| `TMP_TTL_HOURS` | `24` | `tmp/`、`attachments/v1/tmp/` 保留时长 |
+| `CACHE_TTL_HOURS` | `168` | `cache/` 保留时长 |
+| `LOG_TTL_HOURS` | `168` | `logs/` 保留时长 |
+| `SESSION_TTL_HOURS` | `0` | `>0` 时才清理旧会话 |
+| `DSH_TEMP_WARN_MB` | `8192` | 临时目录压力阈值 |
+| `DSH_MIN_FREE_MB` | `5120` | 剩余空间压力阈值 |
+| `AUTO_RESTART` | `1` | 崩溃自动重启（最多 5 次退避） |
+| `DSH_OPEN_GATE` | `0` | `1` 时 `/` 自动带 token 跳转（等于公开执行入口） |
+| `BASIC_AUTH` | 空 | `user:pass`，给全站加一层 Basic Auth |
+| `HOST_TOKEN` | 空 | 覆盖控制台令牌（默认用 DSH launch token） |
+| `DSH_EXTRA_ARGS` | 空 | 追加给 `dsh web` 的参数 |
+
+## 定时清理策略
+
+每 `CLEAN_INTERVAL_MIN` 分钟执行一次，磁盘压力时自动升级为激进模式（TTL 除以 4）：
+
+- `$DSH_HOME/tmp/`、`attachments/v1/tmp/`、`session-purge-trash/`：超过 24h 的文件
+- `$DSH_HOME/cache/`、`logs/`：超过 7 天的文件
+- 工作区顶层 `.tmp`、`.tmpdir`、`.staging-*`：超过 60 分钟
+- `~/.npm/_cacache`：超过 2GB 时整目录清掉
+- 压力下额外清理 `$DSH_HOME/tmp/dsh-subprocess-*`、`dsh-workspace-changes-*`、`dsh-ssh-*`（60 分钟）
+
+**永不删除**：`sessions/`、`storages/`、`attachments/` 对象、`profiles/`、`spill/`（由 DSH 自己管理）。
+这些规则来自本机 `dsh-web` 项目的运维经验：spill 不持久化、workspace-changes 是会话临时目录、
+subprocess 只在磁盘压力下按年龄清理。
+
+## 本地 / CI 测试
+
+```bash
+npm install
+SERVER_PORT=7300 DSH_HOME=$PWD/.dsh-home DSH_WORKSPACE=$PWD/.dsh-work \
+  DSH_AUTO_INSTALL=0 bash scripts/smoke.sh
+```
+
+GitHub Actions（`.github/workflows/ci.yml`）在 `ubuntu-24.04` + Node 24 上跑同一套 smoke：
+健康检查 → token 交换 → cookie 首页 → 反代状态 → 清理 → WebSocket 隧道 → 停止。
+
+## 安全说明
+
+- 网关只做固定 argv 的转发，不接受任何用户输入拼命令。
+- DSH 始终绑定 `127.0.0.1`；公网只暴露网关。
+- 默认不带 Basic Auth，靠 launch token 保护；公开机器建议再加 `BASIC_AUTH=user:pass`。
+- 这是一个个人临时使用的小主机，不要在里面放生产密钥或不可替代的数据。

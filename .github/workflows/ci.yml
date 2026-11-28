@@ -1,0 +1,42 @@
+name: smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SERVER_PORT: "7300"
+      DSH_HOME: ${{ github.workspace }}/.dsh-home
+      DSH_WORKSPACE: ${{ github.workspace }}/.dsh-work
+      DSH_AUTO_INSTALL: "0"
+      DSH_INTERNAL_PORT: "18787"
+      MEM_LIMIT_MB: "25600"
+      DISK_LIMIT_MB: "25600"
+      CLEAN_INTERVAL_MIN: "5"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Show runtime
+        run: node -v && npm -v && df -h /
+      - name: Install dsh
+        run: npm install --no-audit --no-fund
+      - name: Syntax check
+        run: node --check index.js
+      - name: Smoke test
+        run: bash scripts/smoke.sh
+      - name: Host log
+        if: always()
+        run: |
+          echo "--- host.log ---"
+          tail -200 host.log 2>/dev/null || true
