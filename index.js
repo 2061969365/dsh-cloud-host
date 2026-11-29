@@ -3,6 +3,7 @@
 
 const http = require('node:http');
 const net = require('node:net');
+const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -51,6 +52,9 @@ const CONFIG = {
 };
 
 CONFIG.tmpDir = path.join(CONFIG.dshHome, 'tmp');
+CONFIG.logFile = ENV.LOG_FILE === '' ? null : path.resolve(ENV.LOG_FILE || path.join(CONFIG.dshHome, 'logs', 'host.log'));
+CONFIG.logMaxMb = envInt('LOG_MAX_MB', 10);
+CONFIG.lastExitFile = path.join(CONFIG.dshHome, 'last-exit.json');
 
 const state = {
   phase: 'idle',
@@ -75,6 +79,34 @@ const logs = [];
 let logSeq = 0;
 const logStreams = new Set();
 
+let fileLog = null;
+let fileLogLines = 0;
+function openFileLog() {
+  if (!CONFIG.logFile) return;
+  try {
+    fs.mkdirSync(path.dirname(CONFIG.logFile), { recursive: true });
+    try {
+      const stat = fs.statSync(CONFIG.logFile);
+      if (stat.size > CONFIG.logMaxMb * 1048576) fs.renameSync(CONFIG.logFile, `${CONFIG.logFile}.1`);
+    } catch {}
+    fileLog = fs.createWriteStream(CONFIG.logFile, { flags: 'a' });
+    fileLog.on('error', () => {
+      fileLog = null;
+    });
+  } catch {
+    fileLog = null;
+  }
+}
+function rotateFileLog() {
+  if (!fileLog || fileLog.bytesWritten < CONFIG.logMaxMb * 1048576) return;
+  try {
+    fileLog.end();
+    fs.renameSync(CONFIG.logFile, `${CONFIG.logFile}.1`);
+  } catch {}
+  openFileLog();
+}
+openFileLog();
+
 function stripAnsi(text) {
   return String(text).replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
 }
@@ -93,6 +125,13 @@ function log(line, tag = 'host', opts = {}) {
   logs.push(entry);
   if (logs.length > LOG_LIMIT) logs.splice(0, logs.length - LOG_LIMIT);
   console.log(`[${tag}] ${clean}`);
+  if (fileLog) {
+    try {
+      fileLog.write(`${entry.at} [${tag}] ${maskSecrets(entry.line)}\n`);
+      fileLogLines += 1;
+      if (fileLogLines % 500 === 0) rotateFileLog();
+    } catch {}
+  }
   for (const res of logStreams) {
     try {
       res.write(`id: ${entry.seq}\ndata: ${JSON.stringify(entry)}\n\n`);
@@ -100,6 +139,27 @@ function log(line, tag = 'host', opts = {}) {
       logStreams.delete(res);
     }
   }
+}
+
+function writeLastExit(reason, extra = {}) {
+  try {
+    const payload = {
+      at: new Date().toISOString(),
+      reason,
+      phase: state.phase,
+      exitCode: state.exitCode,
+      pid: state.pid,
+      internalPort: state.internalPort,
+      restarts: state.restarts,
+      uptimeSec: state.startedAt ? Math.round((Date.now() - state.startedAt) / 1000) : 0,
+      memLimitMb: CONFIG.memLimitMb,
+      diskLimitMb: CONFIG.diskLimitMb,
+      ...extra,
+      tail: logs.slice(-80).map((entry) => `${entry.at} [${entry.tag}] ${maskSecrets(entry.line)}`),
+    };
+    fs.mkdirSync(path.dirname(CONFIG.lastExitFile), { recursive: true });
+    fs.writeFileSync(CONFIG.lastExitFile, JSON.stringify(payload, null, 2));
+  } catch {}
 }
 
 function json(res, status, body) {
@@ -336,6 +396,7 @@ async function startDsh() {
       state.token = null;
       state.announced = null;
       log(`dsh exited code=${code} signal=${signal ?? 'none'} intentional=${intentional}`, 'host');
+      writeLastExit(intentional ? 'dsh-stop' : 'dsh-crash', { code, signal });
       if (!intentional && CONFIG.autoRestart) scheduleRestart();
     });
 
@@ -1025,10 +1086,11 @@ function handleRequest(req, res) {
 }
 
 let shuttingDown = false;
-async function shutdown(signal) {
+async function shutdown(signal, extra = {}) {
   if (shuttingDown) return;
   shuttingDown = true;
   log(`shutdown requested (${signal})`, 'host');
+  writeLastExit(`shutdown-${signal}`, extra);
   await stopDsh('shutdown');
   process.exit(0);
 }
@@ -1043,6 +1105,9 @@ async function main() {
   console.log(`  workspace: ${CONFIG.workspace}`);
   console.log(`  limits   : mem ${CONFIG.memLimitMb} MB / disk ${CONFIG.diskLimitMb} MB`);
   console.log('');
+  log(
+    `config: public=${CONFIG.bind}:${CONFIG.publicPort} dshHome=${CONFIG.dshHome} temp=${CONFIG.tmpDir} workspace=${CONFIG.workspace} mem=${CONFIG.memLimitMb}MB disk=${CONFIG.diskLimitMb}MB log=${CONFIG.logFile ?? 'off'}`,
+  );
 
   await fsp.mkdir(CONFIG.dshHome, { recursive: true });
   await fsp.mkdir(CONFIG.tmpDir, { recursive: true });
@@ -1081,7 +1146,7 @@ async function main() {
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('uncaughtException', (error) => {
     log(`uncaught: ${error.stack || error.message}`, 'host:err');
-    shutdown('uncaughtException');
+    shutdown('uncaughtException', { error: error.stack || error.message });
   });
 
   let stdinBuffer = '';

@@ -72,6 +72,25 @@
 | `BASIC_AUTH` | 空 | `user:pass`，给全站加一层 Basic Auth |
 | `HOST_TOKEN` | 空 | 覆盖控制台令牌（默认用 DSH launch token） |
 | `DSH_EXTRA_ARGS` | 空 | 追加给 `dsh web` 的参数 |
+| `LOG_FILE` | `$DSH_HOME/logs/host.log` | 网关日志文件；设为空字符串关闭 |
+| `LOG_MAX_MB` | `10` | 日志文件上限，超过轮转为 `host.log.1` |
+
+## 日志与排障
+
+- **面板 Console**：实时 `[host]` / `[dsh]` / `[clean]` 输出（只保留本次启动）。
+- **控制台页面**：`/__host?token=...` 底部日志窗；或 `curl -N "http://IP:PORT/__host/api/logs?token=..."`。
+- **持久文件**：`$DSH_HOME/logs/host.log`（默认 10MB 轮转，token 自动打码）。
+- **上次退出原因**：`$DSH_HOME/last-exit.json`，含 reason、退出码、信号、运行时长、最后 80 行日志。
+- **DSH 自身日志**：`$DSH_HOME/logs/`（`startup-*.log`、`crash-*.log`、`eventloop.log`）。
+
+服务“莫名其妙停掉”时按顺序查：
+
+1. `$DSH_HOME/last-exit.json`：`reason` 是 `shutdown-SIGTERM` 说明是面板/系统发的停止信号；
+   是 `dsh-crash` 则是 DSH 自己崩了；文件不存在说明整个容器被直接杀掉（多为 OOM 或节点故障）。
+2. 面板 **Activity**：看是否有 stop/restart/suspend 记录或计划任务。
+3. 面板资源图：停止前内存是否顶满 `Memory` 限额（4GB 很容易 OOM，exit code 137）。
+4. 节点管理员：`grep <server-uuid> /var/log/pterodactyl/wings.log`，搜 `oom`、`137`、`disk`；
+   `docker inspect -f '{{.State.OOMKilled}} {{.State.ExitCode}}' <container>`。
 
 ## 定时清理策略
 
