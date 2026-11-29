@@ -13,15 +13,17 @@
 ## 特性
 
 - **单端口**：面板只分配一个端口即可，DSH 内部端口自动选空闲（默认 18787 起）。
-- **零依赖**：只用 Node 内置模块；首次启动可自动 `npm install @deepseek-ai/dsh`。
+- **零依赖**：只用 Node 内置模块。
+- **自举运行时**：容器 Node 低于 24.9 时，自动下载 Node 24 到 `$DSH_HOME/runtimes` 并安装 `pnpm@11`；
+  首次启动还会自动安装 `@deepseek-ai/dsh`，所以 Node 20/22 的 egg 也能直接跑。
 - **令牌入口**：控制台打印带 launch token 的地址；`/` 无令牌时显示引导页而不是 401。
 - **小主机控制台**：`/__host` 查看状态、启动/停止/重启、实时日志、手动清理。
-- **资源护栏**：内存 25GB / 磁盘 25GB 软限制；RSS 超 95% 自动重启；定时清理临时文件。
+- **资源护栏**：内存跟面板（`SERVER_MEMORY`）、磁盘默认 `auto`；RSS 超 95% 自动重启；定时清理临时文件。
 - **适配翼龙**：读 `SERVER_PORT`；`DSH_HOME=/home/container/.dsh` 持久化；响应 `SIGTERM` 与控制台 `stop`。
 
 ## 部署
 
-1. 面板新建 **Node.js** egg（建议 Node **24**，DSH 要求 `>=24.9.0`），分配 **1 个公网端口**。
+1. 面板新建 **Node.js** egg（Node 20/22 也能用：启动时会自动下载 Node 24 运行时），分配 **1 个公网端口**。
 2. 服务器限制：**Memory 25600 MB**、**Disk 25600 MB**（25GB）。
 3. 把 `index.js` 上传到 `/home/container`，Startup Command 设为：
 
@@ -29,8 +31,8 @@
    node index.js
    ```
 
-4. 首次启动会自动安装 DSH（`DSH_AUTO_INSTALL=1`，默认开启）。想自己管理依赖时设 `DSH_AUTO_INSTALL=0`
-   并在 `/home/container` 里 `npm install @deepseek-ai/dsh`。
+4. 首次启动会自动安装 DSH（`DSH_AUTO_INSTALL=1`，默认开启）和 `pnpm@11`（插件管理用）。
+   想自己管理依赖时设 `DSH_AUTO_INSTALL=0` 并在 `/home/container` 里 `npm install @deepseek-ai/dsh`。
 5. 控制台出现：
 
    ```
@@ -58,8 +60,9 @@
 | `DSH_NODE_BIN` | `process.execPath` | 用指定 Node 跑 DSH |
 | `DSH_AUTO_INSTALL` | `1` | 找不到 DSH 时自动 npm 安装 |
 | `DSH_VERSION` | `latest` | 自动安装的版本 |
-| `MEM_LIMIT_MB` | `SERVER_MEMORY` / `25600` | 内存软限制，DSH 堆上限取其 75% |
-| `DISK_LIMIT_MB` | `25600` | 磁盘软限制 |
+| `DSH_PNPM_VERSION` | `11` | 自动安装的 pnpm 版本（插件管理用） |
+| `MEM_LIMIT_MB` | `SERVER_MEMORY` / `25600` | 内存软限制，DSH 堆上限取其 75%；`0` = 不限 |
+| `DISK_LIMIT_MB` | `auto` | 磁盘软限制：`auto` 读 `SERVER_DISK`，没有则不设上限、只按剩余空间守；填 MB（如 `40960`）则固定 |
 | `CLEAN_INTERVAL_MIN` | `30` | 定时清理间隔 |
 | `TMP_TTL_HOURS` | `24` | `tmp/`、`attachments/v1/tmp/` 保留时长 |
 | `CACHE_TTL_HOURS` | `168` | `cache/` 保留时长 |
@@ -83,6 +86,10 @@
 - **上次退出原因**：`$DSH_HOME/last-exit.json`，含 reason、退出码、信号、运行时长、最后 80 行日志。
 - **DSH 自身日志**：`$DSH_HOME/logs/`（`startup-*.log`、`crash-*.log`、`eventloop.log`）。
 
+> 如果一直没出现 `dsh web: ...?token=`：先看 `[host]` 有没有 `Node runtime ready` 和 `pnpm installed`。
+> Node < 24.9 时 `dsh` 入口会静默退出（exit 0，没有报错），新版网关会自动下载 Node 24 到
+> `$DSH_HOME/runtimes/`；下载失败时设 `DSH_NODE_BIN` 或换 Node 24 的 egg 镜像。
+
 服务“莫名其妙停掉”时按顺序查：
 
 1. `$DSH_HOME/last-exit.json`：`reason` 是 `shutdown-SIGTERM` 说明是面板/系统发的停止信号；
@@ -93,6 +100,10 @@
    `docker inspect -f '{{.State.OOMKilled}} {{.State.ExitCode}}' <container>`。
 
 ## 定时清理策略
+
+> 翼龙的面板磁盘配额**不会注入容器**：`SERVER_MEMORY` 会注入，磁盘不会。所以 `DISK_LIMIT_MB` 默认 `auto`
+> （读不到配额就不设软上限，只按真实剩余空间守）。把面板磁盘改成 40GB 后**不用改代码**；
+> 想保留“用到 90% 就提前清理”的行为，再显式设 `DISK_LIMIT_MB=40960`。
 
 每 `CLEAN_INTERVAL_MIN` 分钟执行一次，磁盘压力时自动升级为激进模式（TTL 除以 4）：
 

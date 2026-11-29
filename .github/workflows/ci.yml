@@ -20,7 +20,6 @@ jobs:
       DSH_AUTO_INSTALL: "0"
       DSH_INTERNAL_PORT: "18787"
       MEM_LIMIT_MB: "25600"
-      DISK_LIMIT_MB: "25600"
       CLEAN_INTERVAL_MIN: "5"
     steps:
       - uses: actions/checkout@v4
@@ -40,3 +39,30 @@ jobs:
         run: |
           echo "--- host.log ---"
           tail -200 host.log 2>/dev/null || true
+
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SERVER_PORT: "7301"
+      DSH_HOME: ${{ github.workspace }}/.dsh-home-boot
+      DSH_WORKSPACE: ${{ github.workspace }}/.dsh-work-boot
+      DSH_AUTO_INSTALL: "1"
+      DSH_VERSION: "0.2.2-rc.5"
+      DSH_INTERNAL_PORT: "18788"
+      MEM_LIMIT_MB: "25600"
+      CLEAN_INTERVAL_MIN: "5"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Show runtime
+        run: node -v && npm -v && df -h /
+      - name: Bootstrap smoke (Node 20 -> auto Node 24 + dsh + pnpm)
+        run: bash scripts/smoke.sh
+      - name: Host log
+        if: always()
+        run: |
+          echo "--- host.log ---"
+          tail -300 host.log 2>/dev/null || true

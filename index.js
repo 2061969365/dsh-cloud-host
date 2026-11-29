@@ -2,12 +2,13 @@
 'use strict';
 
 const http = require('node:http');
+const https = require('node:https');
 const net = require('node:net');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
 const ENV = process.env;
 const IS_WIN = process.platform === 'win32';
@@ -23,6 +24,15 @@ function envBool(name, fallback) {
   if (v === '') return fallback;
   return v === '1' || v === 'true' || v === 'yes' || v === 'on';
 }
+function envDiskLimitMb() {
+  const raw = String(ENV.DISK_LIMIT_MB ?? '').trim().toLowerCase();
+  if (raw === '' || raw === 'auto') {
+    const serverDisk = Number.parseInt(ENV.SERVER_DISK ?? '', 10);
+    return Number.isFinite(serverDisk) && serverDisk > 0 ? serverDisk : 0;
+  }
+  const value = Number.parseInt(raw, 10);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
 
 const CONFIG = {
   publicPort: envInt('SERVER_PORT', envInt('PORT', 8080)),
@@ -31,7 +41,7 @@ const CONFIG = {
   dshHome: path.resolve(ENV.DSH_HOME || path.join(HOME, '.dsh')),
   workspace: path.resolve(ENV.DSH_WORKSPACE || HOME),
   memLimitMb: envInt('MEM_LIMIT_MB', envInt('SERVER_MEMORY', 25600)),
-  diskLimitMb: envInt('DISK_LIMIT_MB', 25600),
+  diskLimitMb: envDiskLimitMb(),
   cleanIntervalMin: envInt('CLEAN_INTERVAL_MIN', 30),
   tmpTtlH: envInt('TMP_TTL_HOURS', 24),
   cacheTtlH: envInt('CACHE_TTL_HOURS', 24 * 7),
@@ -48,6 +58,7 @@ const CONFIG = {
   basicAuth: ENV.BASIC_AUTH || '',
   hostToken: ENV.HOST_TOKEN || '',
   nodeBin: ENV.DSH_NODE_BIN || process.execPath,
+  pnpmVersion: ENV.DSH_PNPM_VERSION || '11',
   dshExtraArgs: String(ENV.DSH_EXTRA_ARGS || '').split(/\s+/).filter(Boolean),
 };
 
@@ -61,6 +72,8 @@ const state = {
   child: null,
   pid: null,
   internalPort: null,
+  nodeVersion: process.versions.node,
+  pnpmVersion: null,
   startedAt: 0,
   readyAt: 0,
   exitCode: null,
@@ -261,6 +274,7 @@ async function pickInternalPort() {
 function dshCandidates() {
   const list = [];
   if (ENV.DSH_BIN) list.push(path.resolve(ENV.DSH_BIN));
+  list.push(path.join(CONFIG.workspace, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
   list.push(path.join(CWD, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
   list.push(path.join(__dirname, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
   list.push(path.join(HOME, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
@@ -282,26 +296,217 @@ async function resolveDsh() {
 }
 
 function runCommand(command, args, options = {}) {
+  const { tag = 'cmd', ...spawnOptions } = options;
   return new Promise((resolve) => {
-    const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(command, args, { ...spawnOptions, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let out = '';
     let err = '';
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString();
       out += text;
-      for (const line of text.split('\n')) log(line, 'npm');
+      for (const line of text.split('\n')) log(line, tag);
     });
     child.stderr.on('data', (chunk) => {
       const text = chunk.toString();
       err += text;
-      for (const line of text.split('\n')) log(line, 'npm');
+      for (const line of text.split('\n')) log(line, tag);
     });
     child.on('error', (error) => resolve({ code: -1, out, err: String(error.message || error) }));
     child.on('close', (code) => resolve({ code, out, err }));
   });
 }
 
-async function ensureDsh() {
+function nodeVersionAtLeast(current, minimum) {
+  const parse = (value) => String(value).replace(/^v/, '').split('.').map((part) => Number.parseInt(part, 10) || 0);
+  const have = parse(current);
+  const need = parse(minimum);
+  for (let i = 0; i < 3; i += 1) {
+    if (have[i] > need[i]) return true;
+    if (have[i] < need[i]) return false;
+  }
+  return true;
+}
+
+function runtimeEnv(runtime, extra = {}) {
+  const pathValue = [runtime.pathDir, ENV.PATH || ''].filter(Boolean).join(IS_WIN ? ';' : ':');
+  return { ...ENV, ...extra, PATH: pathValue, Path: pathValue };
+}
+
+function npmCliPath(runtime) {
+  const candidates = IS_WIN
+    ? [path.join(runtime.pathDir, 'node_modules', 'npm', 'bin', 'npm-cli.js')]
+    : [
+        path.join(runtime.pathDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+        path.join(runtime.pathDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+function npmInvocation(runtime) {
+  const cli = npmCliPath(runtime);
+  if (cli) return { command: runtime.nodeBin, prefix: [cli] };
+  return { command: IS_WIN ? 'npm.cmd' : 'npm', prefix: [] };
+}
+
+function httpGet(url, redirects = 6) {
+  return new Promise((resolve, reject) => {
+    const request = https.get(url, { headers: { 'user-agent': 'dsh-cloud-host' } }, (response) => {
+      const status = response.statusCode || 0;
+      if ([301, 302, 303, 307, 308].includes(status) && response.headers.location && redirects > 0) {
+        response.resume();
+        resolve(httpGet(new URL(response.headers.location, url).href, redirects - 1));
+        return;
+      }
+      resolve(response);
+    });
+    request.on('error', reject);
+    request.setTimeout(120000, () => request.destroy(new Error(`timeout: ${url}`)));
+  });
+}
+
+async function fetchText(url) {
+  const response = await httpGet(url);
+  if ((response.statusCode || 0) !== 200) {
+    response.resume();
+    throw new Error(`HTTP ${response.statusCode} for ${url}`);
+  }
+  return new Promise((resolve, reject) => {
+    let text = '';
+    response.setEncoding('utf8');
+    response.on('data', (chunk) => (text += chunk));
+    response.on('end', () => resolve(text));
+    response.on('error', reject);
+  });
+}
+
+async function fetchToFile(url, dest) {
+  const response = await httpGet(url);
+  if ((response.statusCode || 0) !== 200) {
+    response.resume();
+    throw new Error(`HTTP ${response.statusCode} for ${url}`);
+  }
+  const total = Number(response.headers['content-length'] || 0);
+  let received = 0;
+  let reported = 0;
+  return new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(dest);
+    response.on('data', (chunk) => {
+      received += chunk.length;
+      if (received - reported >= 16 * 1048576) {
+        reported = received;
+        const suffix = total ? `/${Math.round(total / 1048576)}` : '';
+        log(`downloading ${path.basename(dest)}: ${Math.round(received / 1048576)}${suffix} MB`);
+      }
+    });
+    response.pipe(out);
+    out.on('finish', () => out.close(() => resolve(received)));
+    out.on('error', reject);
+    response.on('error', reject);
+  });
+}
+
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(file);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+async function ensureNodeRuntime() {
+  if (ENV.DSH_NODE_BIN) {
+    const nodeBin = path.resolve(ENV.DSH_NODE_BIN);
+    log(`using DSH_NODE_BIN=${nodeBin}`);
+    return { nodeBin, pathDir: path.dirname(nodeBin), bootstrapped: false };
+  }
+  if (nodeVersionAtLeast(process.versions.node, [24, 9, 0])) {
+    return { nodeBin: process.execPath, pathDir: path.dirname(process.execPath), bootstrapped: false };
+  }
+  if (process.platform !== 'linux') {
+    log(`node ${process.versions.node} is older than 24.9 and auto-bootstrap only supports linux; set DSH_NODE_BIN`, 'host:err');
+    return { nodeBin: process.execPath, pathDir: path.dirname(process.execPath), bootstrapped: false };
+  }
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const runtimes = path.join(CONFIG.dshHome, 'runtimes');
+  try {
+    for (const name of fs.readdirSync(runtimes)) {
+      if (!/^node-v24\./.test(name)) continue;
+      const candidate = path.join(runtimes, name, 'bin', 'node');
+      if (fs.existsSync(candidate)) {
+        log(`reusing Node runtime ${candidate}`);
+        return { nodeBin: candidate, pathDir: path.dirname(candidate), bootstrapped: true };
+      }
+    }
+  } catch {}
+  log(`node ${process.versions.node} < 24.9.0; downloading a Node 24 runtime into ${runtimes}`, 'host');
+  const index = JSON.parse(await fetchText('https://nodejs.org/dist/index.json'));
+  const release = Array.isArray(index) ? index.find((entry) => String(entry.version).startsWith('v24.')) : undefined;
+  if (!release) throw new Error('nodejs.org index has no v24 release');
+  const version = release.version;
+  const file = `node-${version}-linux-${arch}.tar.gz`;
+  const base = `https://nodejs.org/dist/${version}`;
+  fs.mkdirSync(runtimes, { recursive: true });
+  const archive = path.join(runtimes, file);
+  if (!fs.existsSync(archive)) await fetchToFile(`${base}/${file}`, archive);
+  try {
+    const sums = await fetchText(`${base}/SHASUMS256.txt`);
+    const row = sums.split('\n').find((line) => line.trim().endsWith(` ${file}`));
+    if (row) {
+      const expected = row.trim().split(/\s+/)[0];
+      const actual = await sha256File(archive);
+      if (expected !== actual) {
+        fs.rmSync(archive, { force: true });
+        throw new Error(`sha256 mismatch for ${file}`);
+      }
+      log(`node ${version} checksum ok`);
+    }
+  } catch (error) {
+    if (/sha256 mismatch/.test(error.message)) throw error;
+    log(`node checksum verification skipped: ${error.message}`, 'host:err');
+  }
+  log(`extracting ${file}`);
+  const result = await runCommand('tar', ['-xzf', archive, '-C', runtimes], { tag: 'node' });
+  if (result.code !== 0) throw new Error(`tar failed: ${result.err.trim().slice(-300)}`);
+  const dir = path.join(runtimes, `node-${version}-linux-${arch}`);
+  const nodeBin = path.join(dir, 'bin', 'node');
+  if (!fs.existsSync(nodeBin)) throw new Error('node binary missing after extraction');
+  try {
+    fs.rmSync(archive, { force: true });
+  } catch {}
+  log(`Node runtime ready: ${nodeBin}`);
+  return { nodeBin, pathDir: path.dirname(nodeBin), bootstrapped: true };
+}
+
+async function ensurePnpm(runtime) {
+  const toolsDir = path.join(CONFIG.dshHome, 'runtimes', 'tools');
+  const binDir = path.join(toolsDir, 'node_modules', '.bin');
+  const localBin = path.join(binDir, IS_WIN ? 'pnpm.cmd' : 'pnpm');
+  if (fs.existsSync(localBin)) return { binDir, version: null };
+  const system = spawnSync('pnpm', ['--version'], { env: runtimeEnv(runtime), encoding: 'utf8', windowsHide: true });
+  if (system.status === 0 && String(system.stdout || '').trim()) {
+    const version = String(system.stdout).trim();
+    log(`using system pnpm ${version}`);
+    return { binDir: null, version };
+  }
+  log(`pnpm not found; installing pnpm@${CONFIG.pnpmVersion} into ${toolsDir}`, 'host');
+  fs.mkdirSync(toolsDir, { recursive: true });
+  const npm = npmInvocation(runtime);
+  const result = await runCommand(
+    npm.command,
+    [...npm.prefix, 'install', '--prefix', toolsDir, '--no-audit', '--no-fund', '--no-save', `pnpm@${CONFIG.pnpmVersion}`],
+    { cwd: toolsDir, env: runtimeEnv(runtime), tag: 'pnpm' },
+  );
+  if (result.code !== 0 || !fs.existsSync(localBin)) {
+    log('pnpm install failed; plugin installation from the web UI may be unavailable', 'host:err');
+    return { binDir: null, version: null };
+  }
+  log(`pnpm installed: ${localBin}`);
+  return { binDir, version: null };
+}
+
+async function ensureDsh(runtime) {
   let bin = await resolveDsh();
   if (bin) return bin;
   if (!CONFIG.autoInstall) {
@@ -310,11 +515,11 @@ async function ensureDsh() {
     );
   }
   log(`dsh not found; installing @deepseek-ai/dsh@${CONFIG.dshVersion} into ${CONFIG.workspace}`);
-  const npm = IS_WIN ? 'npm.cmd' : 'npm';
+  const npm = npmInvocation(runtime);
   const result = await runCommand(
-    npm,
-    ['install', '--no-save', '--no-package-lock', '--omit=dev', '--no-audit', '--no-fund', `@deepseek-ai/dsh@${CONFIG.dshVersion}`],
-    { cwd: CONFIG.workspace, env: { ...ENV, npm_config_update_notifier: 'false' } },
+    npm.command,
+    [...npm.prefix, 'install', '--no-save', '--no-package-lock', '--omit=dev', '--no-audit', '--no-fund', `@deepseek-ai/dsh@${CONFIG.dshVersion}`],
+    { cwd: CONFIG.workspace, env: runtimeEnv(runtime, { npm_config_update_notifier: 'false' }), tag: 'npm' },
   );
   if (result.code !== 0) {
     throw new Error(`npm install failed with code ${result.code}: ${result.err.trim().split('\n').slice(-6).join(' | ')}`);
@@ -329,17 +534,38 @@ async function startDsh() {
   state.phase = 'starting';
   state.stopping = false;
   try {
-    const bin = await ensureDsh();
+    const runtime = await ensureNodeRuntime();
+    const bin = await ensureDsh(runtime);
+    if (runtime.bootstrapped) {
+      try {
+        const npm = npmInvocation(runtime);
+        log('rebuilding native modules for the bootstrapped Node runtime');
+        await runCommand(npm.command, [...npm.prefix, 'rebuild', '--no-audit', '--no-fund'], {
+          cwd: CONFIG.workspace,
+          env: runtimeEnv(runtime),
+          tag: 'npm',
+        });
+      } catch (error) {
+        log(`npm rebuild failed: ${error.message}`, 'host:err');
+      }
+    }
+    const pnpm = await ensurePnpm(runtime);
+    const probe = spawnSync(runtime.nodeBin, ['-v'], { encoding: 'utf8', windowsHide: true });
+    state.nodeVersion = String(probe.stdout || '').trim() || process.versions.node;
+    state.pnpmVersion = pnpm.version;
     const port = await pickInternalPort();
     state.internalPort = port;
-    const heapMb = Math.max(512, Math.floor(CONFIG.memLimitMb * 0.75));
-    const nodeOptions = [ENV.NODE_OPTIONS || '', `--max-old-space-size=${heapMb}`].filter(Boolean).join(' ');
+    const heapMb = CONFIG.memLimitMb > 0 ? Math.max(512, Math.floor(CONFIG.memLimitMb * 0.75)) : 0;
+    const nodeOptions = [ENV.NODE_OPTIONS || '', heapMb > 0 ? `--max-old-space-size=${heapMb}` : ''].filter(Boolean).join(' ');
     const args = [bin, 'web', '--host', '127.0.0.1', '--port', String(port), '--no-open', ...CONFIG.dshExtraArgs];
-    log(`starting dsh: ${CONFIG.nodeBin} ${args.join(' ')}`);
-    const child = spawn(CONFIG.nodeBin, args, {
+    const pathValue = [pnpm.binDir, runtime.pathDir, ENV.PATH || ''].filter(Boolean).join(IS_WIN ? ';' : ':');
+    log(`starting dsh: node=${state.nodeVersion} (${runtime.nodeBin}) pnpm=${pnpm.binDir ?? state.pnpmVersion ?? 'system'} bin=${bin}`);
+    const child = spawn(runtime.nodeBin, args, {
       cwd: CONFIG.workspace,
       env: {
         ...ENV,
+        PATH: pathValue,
+        Path: pathValue,
         HOME,
         DSH_HOME: CONFIG.dshHome,
         TMPDIR: CONFIG.tmpDir,
@@ -387,6 +613,14 @@ async function startDsh() {
     });
     child.on('error', (error) => log(`spawn error: ${error.message}`, 'host:err'));
     child.on('exit', (code, signal) => {
+      if (outBuf.trim()) {
+        log(outBuf, 'dsh');
+        outBuf = '';
+      }
+      if (errBuf.trim()) {
+        log(errBuf, 'dsh:err');
+        errBuf = '';
+      }
       state.exitCode = code;
       state.pid = null;
       state.child = null;
@@ -396,6 +630,12 @@ async function startDsh() {
       state.token = null;
       state.announced = null;
       log(`dsh exited code=${code} signal=${signal ?? 'none'} intentional=${intentional}`, 'host');
+      if (!intentional && !state.token && Date.now() - state.startedAt < 15000) {
+        log(
+          'hint: dsh exited before printing its URL; Node >= 24.9.0 is required. The host auto-downloads Node 24 on Linux, or set DSH_NODE_BIN / use a Node 24 egg image.',
+          'host:err',
+        );
+      }
       writeLastExit(intentional ? 'dsh-stop' : 'dsh-crash', { code, signal });
       if (!intentional && CONFIG.autoRestart) scheduleRestart();
     });
@@ -713,7 +953,7 @@ function startGuards() {
     const rss = await childRssMb();
     state.lastRssMb = rss;
     if (rss === null) return;
-    if (rss > CONFIG.memLimitMb * 0.95 && Date.now() - state.startedAt > 120_000) {
+    if (CONFIG.memLimitMb > 0 && rss > CONFIG.memLimitMb * 0.95 && Date.now() - state.startedAt > 120_000) {
       log(`memory guard: rss ${rss} MB exceeds ${CONFIG.memLimitMb} MB limit; restarting dsh`, 'guard');
       restartDsh('memory-guard');
     }
@@ -733,7 +973,7 @@ function startGuards() {
       const tmpMb = await sample();
       const lowFree = state.lastFreeMb !== null && state.lastFreeMb < CONFIG.minFreeMb;
       const bigTemp = tmpMb !== null && tmpMb > CONFIG.tempWarnMb;
-      const bigHome = state.lastDiskMb !== null && state.lastDiskMb > CONFIG.diskLimitMb * 0.9;
+      const bigHome = CONFIG.diskLimitMb > 0 && state.lastDiskMb !== null && state.lastDiskMb > CONFIG.diskLimitMb * 0.9;
       await runCleanup(lowFree || bigTemp || bigHome ? 'disk-pressure' : reason, lowFree || bigTemp || bigHome);
     } catch (error) {
       log(`cleanup failed: ${error.message}`, 'host:err');
@@ -910,6 +1150,9 @@ function statusPayload(req, authed) {
     exitCode: state.exitCode,
     memLimitMb: CONFIG.memLimitMb,
     diskLimitMb: CONFIG.diskLimitMb,
+    diskLimitMode: CONFIG.diskLimitMb > 0 ? 'fixed' : 'auto',
+    nodeVersion: state.nodeVersion,
+    pnpmVersion: state.pnpmVersion,
     rssMb: state.lastRssMb,
     dshHome: CONFIG.dshHome,
     workspace: CONFIG.workspace,
@@ -1103,10 +1346,13 @@ async function main() {
   console.log(`  dsh home : ${CONFIG.dshHome}`);
   console.log(`  temp     : ${CONFIG.tmpDir}`);
   console.log(`  workspace: ${CONFIG.workspace}`);
-  console.log(`  limits   : mem ${CONFIG.memLimitMb} MB / disk ${CONFIG.diskLimitMb} MB`);
+  console.log(`  runtime  : node ${process.versions.node}`);
+  const memLabel = CONFIG.memLimitMb > 0 ? `${CONFIG.memLimitMb} MB` : 'auto (不限)';
+  const diskLabel = CONFIG.diskLimitMb > 0 ? `${CONFIG.diskLimitMb} MB` : 'auto (按剩余空间)';
+  console.log(`  limits   : mem ${memLabel} / disk ${diskLabel}`);
   console.log('');
   log(
-    `config: public=${CONFIG.bind}:${CONFIG.publicPort} dshHome=${CONFIG.dshHome} temp=${CONFIG.tmpDir} workspace=${CONFIG.workspace} mem=${CONFIG.memLimitMb}MB disk=${CONFIG.diskLimitMb}MB log=${CONFIG.logFile ?? 'off'}`,
+    `config: public=${CONFIG.bind}:${CONFIG.publicPort} dshHome=${CONFIG.dshHome} temp=${CONFIG.tmpDir} workspace=${CONFIG.workspace} node=${process.versions.node} mem=${memLabel} disk=${diskLabel} log=${CONFIG.logFile ?? 'off'}`,
   );
 
   await fsp.mkdir(CONFIG.dshHome, { recursive: true });

@@ -31,7 +31,7 @@ done
 curl -fsS "$BASE/__host/healthz" | grep -q '"ok":true'
 echo "healthz ok"
 
-for _ in $(seq 1 120); do
+for _ in $(seq 1 300); do
   grep -q "launch token captured (ok)" "$LOG" && break
   sleep 1
 done
@@ -58,10 +58,11 @@ echo "token exchange + index ok"
 curl -s "$BASE/__host/api/status?token=$TOKEN" -o status.json
 node -e "
 const s = require('./status.json');
-if (s.memLimitMb !== 25600 || s.diskLimitMb !== 25600) throw new Error('limits not applied');
+if (s.memLimitMb !== 25600) throw new Error('memory limit not applied');
+if (s.diskLimitMode !== 'auto' || s.diskLimitMb !== 0) throw new Error('disk auto mode not applied');
 if (!Array.isArray(s.disks) || s.disks.length === 0) throw new Error('no disk sample');
 if (s.disks.some((d) => d.freeMb === null)) throw new Error('freeMb missing');
-console.log('status ok:', s.phase, 'internal', s.internalPort, 'freeMb', s.freeMb);
+console.log('status ok:', s.phase, 'internal', s.internalPort, 'disk', s.diskLimitMode, 'freeMb', s.freeMb);
 "
 
 mkdir -p "$DSH_HOME/tmp"
