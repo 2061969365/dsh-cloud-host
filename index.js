@@ -518,7 +518,7 @@ async function ensureDsh(runtime) {
   const npm = npmInvocation(runtime);
   const result = await runCommand(
     npm.command,
-    [...npm.prefix, 'install', '--no-save', '--no-package-lock', '--omit=dev', '--no-audit', '--no-fund', `@deepseek-ai/dsh@${CONFIG.dshVersion}`],
+    [...npm.prefix, 'install', '--prefix', CONFIG.workspace, '--no-save', '--no-package-lock', '--omit=dev', '--no-audit', '--no-fund', `@deepseek-ai/dsh@${CONFIG.dshVersion}`],
     { cwd: CONFIG.workspace, env: runtimeEnv(runtime, { npm_config_update_notifier: 'false' }), tag: 'npm' },
   );
   if (result.code !== 0) {
@@ -540,7 +540,7 @@ async function startDsh() {
       try {
         const npm = npmInvocation(runtime);
         log('rebuilding native modules for the bootstrapped Node runtime');
-        await runCommand(npm.command, [...npm.prefix, 'rebuild', '--no-audit', '--no-fund'], {
+        await runCommand(npm.command, [...npm.prefix, 'rebuild', '--prefix', CONFIG.workspace, '--no-audit', '--no-fund'], {
           cwd: CONFIG.workspace,
           env: runtimeEnv(runtime),
           tag: 'npm',
