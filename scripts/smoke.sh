@@ -117,6 +117,17 @@ grep -q '"ok":true' cleanup.json
 test ! -e "$DSH_HOME/tmp/old.bin"
 echo "cleanup ok"
 
+PROFILE_YAML="$DSH_HOME/profiles/web/pnpm-workspace.yaml"
+if [ -f "$PROFILE_YAML" ]; then
+  test "$(grep -c '^allowBuilds:' "$PROFILE_YAML")" -le 1
+  test "$(grep -c '^dangerouslyAllowAllBuilds:' "$PROFILE_YAML")" -le 1
+  grep -q 'dangerouslyAllowAllBuilds: true' "$PROFILE_YAML"
+  echo "pnpm build policy ok"
+else
+  echo "pnpm build policy file missing: $PROFILE_YAML"
+  exit 1
+fi
+
 node scripts/ws-probe.mjs 127.0.0.1 "$SERVER_PORT"
 echo "websocket tunnel ok"
 

@@ -77,6 +77,29 @@
 | `LOG_MAX_MB` | `10` | 日志文件上限，超过轮转为 `host.log.1` |
 | `PRINT_SECRETS` | `0` | `1` 时把带 token 的入口地址打到**终端**（不进日志文件） |
 | `DSH_PUBLIC_HOST` | 空 | 公网 `host:port`；设置后按 DSH 官方反代姿势启动（保留浏览器 Host + `--trusted-host`） |
+| `DSH_ALLOW_ALL_BUILDS` | `1` | 往 profile 的 `pnpm-workspace.yaml` 写 `dangerouslyAllowAllBuilds: true`，让插件能跑构建脚本 |
+| `DSH_ALLOW_BUILDS` | 空 | 逗号/换行分隔的额外 `allowBuilds` 条目，如 `dshmarket@https://codeload.github.com/.../tar.gz/<sha>` |
+
+## 插件安装与 pnpm 构建脚本
+
+pnpm 11 默认**拦截**依赖的 `preinstall/install/postinstall`，装带原生依赖或 git 来源的插件会报：
+
+- `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`（git 依赖要跑构建脚本）
+- `ERR_PNPM_IGNORED_BUILDS`（普通依赖有未审批的构建脚本）
+
+网关启动时会自动往 `$DSH_HOME/profiles/<profile>/pnpm-workspace.yaml` 写入一个**幂等**的受管块：
+
+```yaml
+# managed by dsh-cloud-host: pnpm build-script policy for plugin installs
+dangerouslyAllowAllBuilds: true
+strictDepBuilds: false
+allowBuilds:
+  'dshmarket@https://codeload.github.com/dsh-market/dsh-market/tar.gz/<sha>': true
+```
+
+你原有的 `packages` / `nodeLinker` / `storeDir` 等键不会被改动。想收紧就把 `DSH_ALLOW_ALL_BUILDS=0`，
+只列具体包到 `DSH_ALLOW_BUILDS`。注意 git 依赖**不能只写包名**，必须写完整解析路径或仓库 URL
+（见 [pnpm allowBuilds 文档](https://pnpm.io/settings/build#allowbuilds)）。
 
 ## 令牌与安全模型
 

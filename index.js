@@ -59,6 +59,12 @@ const CONFIG = {
   pnpmVersion: ENV.DSH_PNPM_VERSION || '11',
   dshExtraArgs: String(ENV.DSH_EXTRA_ARGS || '').split(/\s+/).filter(Boolean),
   printSecrets: ENV.PRINT_SECRETS === '1',
+  profileName: '',
+  allowAllBuilds: envBool('DSH_ALLOW_ALL_BUILDS', true),
+  allowBuilds: String(ENV.DSH_ALLOW_BUILDS || '')
+    .split(/[\n,]/)
+    .map((entry) => entry.trim())
+    .filter(Boolean),
 };
 
 CONFIG.tmpDir = path.join(CONFIG.dshHome, 'tmp');
@@ -547,6 +553,81 @@ async function ensureNodeRuntime() {
   return { nodeBin, pathDir: path.dirname(nodeBin), bootstrapped: true };
 }
 
+const PROFILE_BUILD_HEADER = '# managed by dsh-cloud-host: pnpm build-script policy for plugin installs';
+
+function resolveProfileName() {
+  const root = path.join(CONFIG.dshHome, 'profiles');
+  const exists = (name) => {
+    try {
+      return fs.existsSync(path.join(root, name, 'package.json'));
+    } catch {
+      return false;
+    }
+  };
+  if (ENV.DSH_PROFILE && exists(ENV.DSH_PROFILE)) return ENV.DSH_PROFILE;
+  // The gateway always boots the `web` profile; prefer it over a desktop profile that a
+  // local shell may have leaked into the environment.
+  if (exists('web')) return 'web';
+  try {
+    const names = fs.readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.name.includes('.'))
+      .map((entry) => entry.name)
+      .filter(exists);
+    if (names.length === 1) return names[0];
+  } catch {}
+  return 'web';
+}
+
+function profileWorkspaceFile() {
+  return path.join(CONFIG.dshHome, 'profiles', CONFIG.profileName, 'pnpm-workspace.yaml');
+}
+
+function yamlScalarKey(key) {
+  return /[:#{}[\],&*?|<>=!%@`'"\s]/.test(key) || key.startsWith('-') || key.startsWith('?')
+    ? `'${key.replace(/'/g, "''")}'`
+    : key;
+}
+
+// pnpm 11 blocks dependency build scripts unless allowBuilds permits them, so plugin
+// installs that compile anything (or arrive as git/tarball deps) fail with
+// ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED / ERR_PNPM_IGNORED_BUILDS.
+async function ensureProfileBuildPolicy() {
+  if (!CONFIG.allowAllBuilds && CONFIG.allowBuilds.length === 0) return;
+  const file = profileWorkspaceFile();
+  try {
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    let text = '';
+    try {
+      text = await fsp.readFile(file, 'utf8');
+    } catch {}
+    // Take the user's lines up to our managed block, drop anything we manage, then append
+    // one fresh block. Rebuilding beats patching: a partial earlier write must not survive.
+    const managed = new Set(['dangerouslyAllowAllBuilds', 'strictDepBuilds', 'allowBuilds']);
+    const kept = [];
+    const lines = text.split('\n');
+    const headerAt = lines.findIndex((line) => line.trim() === PROFILE_BUILD_HEADER);
+    const head = headerAt === -1 ? lines : lines.slice(0, headerAt);
+    for (const line of head) {
+      const key = /^([A-Za-z0-9_"'\-]+)\s*:/.exec(line);
+      if (key && managed.has(key[1].replace(/^['"]|['"]$/g, ''))) continue;
+      kept.push(line);
+    }
+    const body = kept.join('\n').replace(/\n+$/, '').replace(/(\n\s+(?:'[^']*'|"[^"]*"|[^:\s]+)\s*:\s*true\s*)+$/g, '');
+    const wanted = [PROFILE_BUILD_HEADER];
+    if (CONFIG.allowAllBuilds) wanted.push('dangerouslyAllowAllBuilds: true', 'strictDepBuilds: false');
+    if (CONFIG.allowBuilds.length) {
+      wanted.push('allowBuilds:');
+      for (const entry of CONFIG.allowBuilds) wanted.push(`  ${yamlScalarKey(entry)}: true`);
+    }
+    const next = `${body ? `${body}\n\n` : ''}${wanted.join('\n')}\n`;
+    if (next === text) return;
+    await fsp.writeFile(file, next);
+    log(`pnpm build policy written to ${file}`, 'host');
+  } catch (error) {
+    log(`could not write pnpm build policy: ${error.message}`, 'host:err');
+  }
+}
+
 async function ensurePnpm(runtime) {
   const toolsDir = path.join(CONFIG.dshHome, 'runtimes', 'tools');
   const binDir = path.join(toolsDir, 'node_modules', '.bin');
@@ -746,6 +827,7 @@ async function startDsh() {
     const runtime = await ensureNodeRuntime();
     const bin = await ensureDsh(runtime);
     const pnpm = await ensurePnpm(runtime);
+    await ensureProfileBuildPolicy();
     const probe = spawnSync(runtime.nodeBin, ['-v'], { encoding: 'utf8', windowsHide: true });
     state.nodeVersion = String(probe.stdout || '').trim() || process.versions.node;
     state.pnpmVersion = pnpm.version;
@@ -1738,6 +1820,7 @@ async function main() {
 
   await fsp.mkdir(CONFIG.dshHome, { recursive: true });
   loadHostToken();
+  CONFIG.profileName = resolveProfileName();
   await fsp.mkdir(CONFIG.tmpDir, { recursive: true });
   await pruneTopLevel(CONFIG.workspace, [/^\.tmp$/, /^\.tmpdir$/, /^\.staging-/], 60 * 60_000, {
     files: 0,
