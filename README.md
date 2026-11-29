@@ -23,6 +23,9 @@
 
 ## 部署
 
+> 运行期要求：**网关宿主 Node ≥20**（本文件自身）；**DSH 子进程 ≥24.9**，低于此版本会自动下载 Node 24 补齐
+> （仅 Linux 容器）。所以 Node 20/22 的翼龙 egg 可以直接用。
+
 1. 面板新建 **Node.js** egg（Node 20/22 也能用：启动时会自动下载 Node 24 运行时），分配 **1 个公网端口**。
 2. 服务器限制：**Memory 25600 MB**、**Disk 25600 MB**（25GB）。
 3. 把 `index.js` 上传到 `/home/container`，Startup Command 设为：
@@ -36,16 +39,11 @@
 5. 控制台出现：
 
    ```
-   [host] 打开: http://<节点IP>:<端口>/?token=...
-   [host] 控制台: http://<节点IP>:<端口>/__host?token=...
+   [host] dsh ready · 入口: http://<节点IP>:<端口>/ · 控制台: http://<节点IP>:<端口>/__host
    ```
 
-   浏览器打开第一条进入 DSH；cookie 会记住登录。**token 随 DSH 重启变化**，以控制台最新输出为准。
-   地址同时写入 `$DSH_HOME/web-url.txt`（0600）。
-
-   > 公网 `/` 只显示一个“粘贴 token”的输入框，**不会打印 token**；`/__host` 同样需要 token。
-   > 如果 token 曾经出现在公开页面或截图里，重启一次 DSH 即可换新（控制台会输出新地址）。
-   > 确实想让 `/` 自动带 token 跳转（等于公开执行入口）时，才设 `DSH_OPEN_GATE=1`。
+   打开 `/__host`，粘贴 `$DSH_HOME/host-token` 的内容登录（面板 File Manager 可以看这个文件）；
+   控制台里有「打开 DSH」按钮，点它进 UI。**token 不打印到日志**，需要临时在面板看就把 `PRINT_SECRETS=1`。
 
 ## 环境变量
 
@@ -77,6 +75,18 @@
 | `DSH_EXTRA_ARGS` | 空 | 追加给 `dsh web` 的参数 |
 | `LOG_FILE` | `$DSH_HOME/logs/host.log` | 网关日志文件；设为空字符串关闭 |
 | `LOG_MAX_MB` | `10` | 日志文件上限，超过轮转为 `host.log.1` |
+| `PRINT_SECRETS` | `0` | `1` 时把带 token 的入口地址打到**终端**（不进日志文件） |
+| `DSH_PUBLIC_HOST` | 空 | 公网 `host:port`；设置后按 DSH 官方反代姿势启动（保留浏览器 Host + `--trusted-host`） |
+
+## 令牌与安全模型
+
+- **两个令牌，互不通用**：
+  - `host-token`（`$DSH_HOME/host-token`，0600，首次启动生成并持久化）：登录 `/__host` 控制台。
+  - DSH launch token（每次 DSH 启动变化）：换取 DSH 的 cookie，只能从控制台页面的「打开 DSH」拿到，
+    或读 `$DSH_HOME/web-url.txt`（0600）。
+- **日志里没有任何 token**：`host.log`、SSE、`last-exit.json` 全部打码；只有 `PRINT_SECRETS=1`
+  才会把带 token 的地址打到终端（方便你在面板临时看一眼）。
+- 公网 `/` 只显示粘贴 token 的输入框；`DSH_OPEN_GATE=1` 才会自动跳转（等于公开入口）。
 
 ## 日志与排障
 
@@ -114,8 +124,9 @@
 - 压力下额外清理 `$DSH_HOME/tmp/dsh-subprocess-*`、`dsh-workspace-changes-*`、`dsh-ssh-*`（60 分钟）
 
 **永不删除**：`sessions/`、`storages/`、`attachments/` 对象、`profiles/`、`spill/`（由 DSH 自己管理）。
+附件对象是你的数据，只能自己在 UI 里删；网关只清 `attachments/v1/tmp/` 这类中转目录。
 这些规则来自本机 `dsh-web` 项目的运维经验：spill 不持久化、workspace-changes 是会话临时目录、
-subprocess 只在磁盘压力下按年龄清理。
+subprocess 只在磁盘压力下按年龄清理。磁盘换成 40GB 也无需改代码；真被附件填满时先手动清附件。
 
 ## 本地 / CI 测试
 

@@ -25,11 +25,11 @@ function envBool(name, fallback) {
   return v === '1' || v === 'true' || v === 'yes' || v === 'on';
 }
 function envDiskLimitMb() {
+  // Pterodactyl injects SERVER_MEMORY / SERVER_IP / SERVER_PORT only; there is no SERVER_DISK,
+  // and the panel's disk quota never reaches the container (`df` sees the host volume).
+  // `auto` therefore means "no fixed soft limit; guard on real free space instead".
   const raw = String(ENV.DISK_LIMIT_MB ?? '').trim().toLowerCase();
-  if (raw === '' || raw === 'auto') {
-    const serverDisk = Number.parseInt(ENV.SERVER_DISK ?? '', 10);
-    return Number.isFinite(serverDisk) && serverDisk > 0 ? serverDisk : 0;
-  }
+  if (raw === '' || raw === 'auto') return 0;
   const value = Number.parseInt(raw, 10);
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
@@ -46,7 +46,6 @@ const CONFIG = {
   tmpTtlH: envInt('TMP_TTL_HOURS', 24),
   cacheTtlH: envInt('CACHE_TTL_HOURS', 24 * 7),
   logTtlH: envInt('LOG_TTL_HOURS', 24 * 7),
-  attachTtlH: envInt('ATTACH_TTL_HOURS', 24 * 14),
   sessionTtlH: envInt('SESSION_TTL_HOURS', 0),
   tempWarnMb: envInt('DSH_TEMP_WARN_MB', 8192),
   minFreeMb: envInt('DSH_MIN_FREE_MB', 5120),
@@ -57,15 +56,37 @@ const CONFIG = {
   openGate: envBool('DSH_OPEN_GATE', false),
   basicAuth: ENV.BASIC_AUTH || '',
   hostToken: ENV.HOST_TOKEN || '',
-  nodeBin: ENV.DSH_NODE_BIN || process.execPath,
   pnpmVersion: ENV.DSH_PNPM_VERSION || '11',
   dshExtraArgs: String(ENV.DSH_EXTRA_ARGS || '').split(/\s+/).filter(Boolean),
+  printSecrets: ENV.PRINT_SECRETS === '1',
 };
 
 CONFIG.tmpDir = path.join(CONFIG.dshHome, 'tmp');
 CONFIG.logFile = ENV.LOG_FILE === '' ? null : path.resolve(ENV.LOG_FILE || path.join(CONFIG.dshHome, 'logs', 'host.log'));
 CONFIG.logMaxMb = envInt('LOG_MAX_MB', 10);
 CONFIG.lastExitFile = path.join(CONFIG.dshHome, 'last-exit.json');
+CONFIG.hostTokenFile = path.join(CONFIG.dshHome, 'host-token');
+// When set, the gateway keeps the browser's Host instead of rewriting it to loopback and
+// forwards --trusted-host for it, which is the documented dsh reverse-proxy pairing.
+CONFIG.publicHost = String(ENV.DSH_PUBLIC_HOST || '').trim();
+
+function loadHostToken() {
+  if (CONFIG.hostToken) return CONFIG.hostToken;
+  try {
+    const saved = fs.readFileSync(CONFIG.hostTokenFile, 'utf8').trim();
+    if (saved) {
+      CONFIG.hostToken = saved;
+      return saved;
+    }
+  } catch {}
+  const generated = crypto.randomBytes(24).toString('base64url');
+  CONFIG.hostToken = generated;
+  try {
+    fs.mkdirSync(CONFIG.dshHome, { recursive: true });
+    fs.writeFileSync(CONFIG.hostTokenFile, `${generated}\n`, { mode: 0o600 });
+  } catch {}
+  return generated;
+}
 
 const state = {
   phase: 'idle',
@@ -85,6 +106,8 @@ const state = {
   lastDiskMb: null,
   lastRssMb: null,
   stopping: false,
+  memoryRestarts: 0,
+  lastToken: null,
 };
 
 const LOG_LIMIT = 800;
@@ -133,14 +156,14 @@ function maskSecrets(text) {
 function log(line, tag = 'host', opts = {}) {
   let clean = stripAnsi(line).replace(/\r$/, '');
   if (!clean) return;
-  if (!opts.raw) clean = maskSecrets(clean);
-  const entry = { seq: ++logSeq, at: new Date().toISOString(), tag, line: clean };
+  const masked = maskSecrets(clean);
+  const entry = { seq: ++logSeq, at: new Date().toISOString(), tag, line: masked };
   logs.push(entry);
   if (logs.length > LOG_LIMIT) logs.splice(0, logs.length - LOG_LIMIT);
-  console.log(`[${tag}] ${clean}`);
+  console.log(`[${tag}] ${opts.raw ? clean : masked}`);
   if (fileLog) {
     try {
-      fileLog.write(`${entry.at} [${tag}] ${maskSecrets(entry.line)}\n`);
+      fileLog.write(`${entry.at} [${tag}] ${masked}\n`);
       fileLogLines += 1;
       if (fileLogLines % 500 === 0) rotateFileLog();
     } catch {}
@@ -200,13 +223,19 @@ function parseCookies(header) {
   for (const part of String(header || '').split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
-    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    const name = part.slice(0, idx).trim();
+    const raw = part.slice(idx + 1).trim();
+    try {
+      out[name] = decodeURIComponent(raw);
+    } catch {
+      out[name] = raw;
+    }
   }
   return out;
 }
 
 function controlSecret() {
-  return CONFIG.hostToken || state.token || '';
+  return CONFIG.hostToken || state.token || state.lastToken || '';
 }
 
 function isAuthed(req, url) {
@@ -219,10 +248,7 @@ function isAuthed(req, url) {
 }
 
 function checkBasicAuth(req, res) {
-  if (!CONFIG.basicAuth) return true;
-  const header = req.headers.authorization || '';
-  const expected = 'Basic ' + Buffer.from(CONFIG.basicAuth).toString('base64');
-  if (header === expected) return true;
+  if (basicAuthOk(req.headers)) return true;
   res.writeHead(401, { 'www-authenticate': 'Basic realm="dsh"' });
   res.end('auth required');
   return false;
@@ -232,18 +258,42 @@ function loopbackAuthority() {
   return `127.0.0.1:${state.internalPort}`;
 }
 
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
 function rewriteHeaders(raw) {
+  const listed = new Set(
+    String(raw.connection || '')
+      .toLowerCase()
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean),
+  );
   const out = {};
   for (const [key, value] of Object.entries(raw)) {
     const name = key.toLowerCase();
-    if (name === 'host') out.host = loopbackAuthority();
-    else if (name === 'origin') out.origin = `http://${loopbackAuthority()}`;
-    else if (name === 'referer') {
-      try {
-        const ref = new URL(String(value));
-        out.referer = `http://${loopbackAuthority()}${ref.pathname}${ref.search}`;
-      } catch {
-        out.referer = `http://${loopbackAuthority()}/`;
+    if (HOP_BY_HOP.has(name) || listed.has(name)) continue;
+    if (name === 'host') {
+      if (CONFIG.publicHost) out.host = String(value);
+      else out.host = loopbackAuthority();
+    } else if (name === 'origin' || name === 'referer') {
+      if (CONFIG.publicHost) out[name] = value;
+      else if (name === 'origin') out.origin = `http://${loopbackAuthority()}`;
+      else {
+        try {
+          const ref = new URL(String(value));
+          out.referer = `http://${loopbackAuthority()}${ref.pathname}${ref.search}`;
+        } catch {
+          out.referer = `http://${loopbackAuthority()}/`;
+        }
       }
     } else if (name.startsWith('x-forwarded-')) {
       continue;
@@ -296,11 +346,25 @@ async function resolveDsh() {
 }
 
 function runCommand(command, args, options = {}) {
-  const { tag = 'cmd', ...spawnOptions } = options;
+  const { tag = 'cmd', timeoutMs = 15 * 60_000, ...spawnOptions } = options;
   return new Promise((resolve) => {
-    const child = spawn(command, args, { ...spawnOptions, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let settled = false;
     let out = '';
     let err = '';
+    const child = spawn(command, args, { ...spawnOptions, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      log(`${command} ${args.join(' ')} timed out after ${Math.round(timeoutMs / 1000)}s; killing`, 'host:err');
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      done({ code: -2, out, err: `${err}\n[timeout]` });
+    }, timeoutMs);
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString();
       out += text;
@@ -311,8 +375,8 @@ function runCommand(command, args, options = {}) {
       err += text;
       for (const line of text.split('\n')) log(line, tag);
     });
-    child.on('error', (error) => resolve({ code: -1, out, err: String(error.message || error) }));
-    child.on('close', (code) => resolve({ code, out, err }));
+    child.on('error', (error) => done({ code: -1, out, err: String(error.message || error) }));
+    child.on('close', (code) => done({ code, out, err }));
   });
 }
 
@@ -344,8 +408,12 @@ function npmCliPath(runtime) {
 
 function npmInvocation(runtime) {
   const cli = npmCliPath(runtime);
-  if (cli) return { command: runtime.nodeBin, prefix: [cli] };
-  return { command: IS_WIN ? 'npm.cmd' : 'npm', prefix: [] };
+  const invocation = cli ? { command: runtime.nodeBin, prefix: [cli] } : { command: IS_WIN ? 'npm.cmd' : 'npm', prefix: [] };
+  if (!runtime.npmVersion) {
+    const probe = spawnSync(invocation.command, [...invocation.prefix, '--version'], { encoding: 'utf8', windowsHide: true });
+    runtime.npmVersion = String(probe.stdout || '').trim();
+  }
+  return invocation;
 }
 
 function httpGet(url, redirects = 6) {
@@ -487,8 +555,13 @@ async function ensurePnpm(runtime) {
   const system = spawnSync('pnpm', ['--version'], { env: runtimeEnv(runtime), encoding: 'utf8', windowsHide: true });
   if (system.status === 0 && String(system.stdout || '').trim()) {
     const version = String(system.stdout).trim();
-    log(`using system pnpm ${version}`);
-    return { binDir: null, version };
+    const major = Number.parseInt(version.split('.')[0], 10) || 0;
+    const nodeMajor = Number.parseInt(String(process.versions.node).split('.')[0], 10) || 0;
+    if (nodeMajor >= 22 || major < 11) {
+      log(`using system pnpm ${version}`);
+      return { binDir: null, version };
+    }
+    log(`system pnpm ${version} needs Node >=22 for pnpm 11; installing a private copy`, 'host');
   }
   log(`pnpm not found; installing pnpm@${CONFIG.pnpmVersion} into ${toolsDir}`, 'host');
   fs.mkdirSync(toolsDir, { recursive: true });
@@ -507,39 +580,109 @@ async function ensurePnpm(runtime) {
   return { binDir, version: String(probe.stdout || '').trim() || null };
 }
 
-function nativeMarkerPath(runtime, nodeVersion) {
-  return path.join(CONFIG.dshHome, 'runtimes', `.native-${nodeVersion}-${CONFIG.dshVersion}`.replace(/[^\w.-]/g, '_'));
+function nativeMarkerPath(runtime, nodeVersion, root) {
+  const stem = `.native-${nodeVersion}-${CONFIG.dshVersion}-${root}`.replace(/[^\w.-]/g, '_');
+  return path.join(CONFIG.dshHome, 'runtimes', stem);
 }
 
-function hasNativeBuilds() {
-  const modules = path.join(CONFIG.workspace, 'node_modules');
-  const probes = ['node-pty/build/Release/pty.node', 'node-pty/prebuilds', 'koffi/build'];
+function nativeModulesRoot() {
+  const dshBin = dshCandidates().find((candidate) => fs.existsSync(candidate));
+  if (dshBin) {
+    const marker = `${path.sep}@deepseek-ai${path.sep}dsh${path.sep}`;
+    const idx = dshBin.indexOf(marker);
+    if (idx > 0) return dshBin.slice(0, idx);
+  }
+  return CONFIG.workspace;
+}
+
+function hasNativeBuilds(root) {
+  const modules = path.join(root, 'node_modules');
+  const probes = ['node-pty/build/Release/pty.node', 'node-pty/prebuilds', 'koffi/build', '.bin/node-pty'];
   return probes.some((probe) => fs.existsSync(path.join(modules, probe)));
 }
 
-async function approveInstallScripts(npm, runtime) {
-  for (const args of [
-    [...npm.prefix, 'approve-scripts', '--all'],
-    [...npm.prefix, 'install-scripts', 'approve', '--all'],
-  ]) {
-    const result = await runCommand(npm.command, args, { cwd: CONFIG.workspace, env: runtimeEnv(runtime), tag: 'npm' });
+const NATIVE_SCRIPT_PACKAGES = [
+  '@deepseek-ai/dsh-subprocess-local',
+  'node-pty',
+  'koffi',
+  'protobufjs',
+  'esbuild',
+  'sharp',
+  'better-sqlite3',
+];
+
+function ensureWorkspaceManifest(root) {
+  if (typeof root !== 'string' || !root) {
+    log('skip allowScripts: no module root resolved', 'host:err');
+    return false;
+  }
+  const file = path.join(root, 'package.json');
+  try {
+    if (!fs.existsSync(file)) {
+      if (path.resolve(root) === path.resolve(CONFIG.workspace)) {
+        log(`not creating ${file}: that is the user workspace. Native deps rely on their shipped prebuilds.`, 'host');
+        return false;
+      }
+      const created = { name: 'dsh-cloud-host-runtime', private: true, allowScripts: {} };
+      for (const name of NATIVE_SCRIPT_PACKAGES) created.allowScripts[name] = true;
+      fs.writeFileSync(file, `${JSON.stringify(created, null, 2)}\n`);
+      log(`created ${file} with allowScripts for ${NATIVE_SCRIPT_PACKAGES.length} native packages`, 'host');
+      return true;
+    }
+    const text = fs.readFileSync(file, 'utf8');
+    const parsed = JSON.parse(text);
+    const allow = parsed.allowScripts && typeof parsed.allowScripts === 'object' ? parsed.allowScripts : {};
+    const missing = NATIVE_SCRIPT_PACKAGES.filter((name) => allow[name] !== true);
+    if (!missing.length) return true;
+    const indent = /^\{\s*\n(\s+)/.exec(text)?.[1]?.length ?? 2;
+    const trailingNewline = text.endsWith('\n') ? '\n' : '';
+    const updated = { ...parsed, allowScripts: { ...allow, ...Object.fromEntries(missing.map((n) => [n, true])) } };
+    fs.writeFileSync(file, `${JSON.stringify(updated, null, indent)}${trailingNewline}`);
+    log(`added allowScripts for ${missing.join(', ')} in ${file}`, 'host');
+    return true;
+  } catch (error) {
+    log(`could not prepare ${file}: ${error.message}; native modules may not build`, 'host:err');
+    return false;
+  }
+}
+
+function npmVersionAtLeast(runtime, minimum) {
+  const parse = (value) => String(value).split('-')[0].split('.').map((part) => Number.parseInt(part, 10) || 0);
+  const have = parse(runtime.npmVersion || '0');
+  const need = parse(minimum);
+  for (let i = 0; i < 3; i += 1) {
+    if (have[i] > need[i]) return true;
+    if (have[i] < need[i]) return false;
+  }
+  return true;
+}
+
+async function approveInstallScripts(npm, runtime, root) {
+  ensureWorkspaceManifest(root);
+  const modern = npmVersionAtLeast(runtime, '11.18.0') || npmVersionAtLeast(runtime, '12.0.0');
+  const order = modern
+    ? [['approve-scripts', '--all'], ['install-scripts', 'approve', '--all']]
+    : [['install-scripts', 'approve', '--all'], ['approve-scripts', '--all']];
+  for (const args of order) {
+    const result = await runCommand(npm.command, [...npm.prefix, ...args], { cwd: root, env: runtimeEnv(runtime), tag: 'npm' });
     if (result.code === 0) return true;
   }
+  log(`npm ${runtime.npmVersion || '?'} offers no script-approval command; relying on the allowScripts field`, 'host');
   return false;
 }
 
 async function ensureNativeModules(runtime, nodeVersion) {
-  const marker = nativeMarkerPath(runtime, nodeVersion);
+  const root = nativeModulesRoot();
+  const marker = nativeMarkerPath(runtime, nodeVersion, root);
   if (fs.existsSync(marker)) return;
-  const dshBin = await resolveDsh();
-  if (!dshBin) return;
+  if (!fs.existsSync(path.join(root, 'node_modules'))) return;
   const npm = npmInvocation(runtime);
-  if (!hasNativeBuilds()) {
-    log('native modules look missing (npm may have skipped install scripts); approving and rebuilding');
-    await approveInstallScripts(npm, runtime);
+  if (!hasNativeBuilds(root)) {
+    log(`native modules look missing under ${root}; approving install scripts and rebuilding`);
+    await approveInstallScripts(npm, runtime, root);
   }
-  const rebuild = await runCommand(npm.command, [...npm.prefix, 'rebuild', '--prefix', CONFIG.workspace, '--no-audit', '--no-fund'], {
-    cwd: CONFIG.workspace,
+  const rebuild = await runCommand(npm.command, [...npm.prefix, 'rebuild', '--prefix', root, '--no-audit', '--no-fund'], {
+    cwd: root,
     env: runtimeEnv(runtime),
     tag: 'npm',
   });
@@ -549,7 +692,7 @@ async function ensureNativeModules(runtime, nodeVersion) {
   }
   try {
     fs.mkdirSync(path.dirname(marker), { recursive: true });
-    fs.writeFileSync(marker, `${new Date().toISOString()}\n`);
+    fs.writeFileSync(marker, `${new Date().toISOString()}\n${root}\n`);
   } catch {}
 }
 
@@ -573,7 +716,7 @@ async function ensureDsh(runtime) {
   }
   if (/allow-scripts|install scripts not yet covered/i.test(result.out + result.err) ) {
     log('approving dependency install scripts so native modules build (npm 11/12 policy)', 'host');
-    await approveInstallScripts(npm, runtime);
+    await approveInstallScripts(npm, runtime, CONFIG.workspace);
     const rebuild = await runCommand(npm.command, [...npm.prefix, 'rebuild', '--prefix', CONFIG.workspace, '--no-audit', '--no-fund'], {
       cwd: CONFIG.workspace,
       env: runtimeEnv(runtime),
@@ -590,6 +733,15 @@ async function startDsh() {
   if (state.phase === 'starting' || state.phase === 'running' || state.phase === 'ready') return;
   state.phase = 'starting';
   state.stopping = false;
+  state.memoryRestarts = 0;
+  const prepareDeadline = setTimeout(() => {
+    if (state.phase !== 'starting' || state.child) return;
+    log('preparation exceeded 20 minutes; giving up and scheduling a restart', 'host:err');
+    state.phase = 'crashed';
+    writeLastExit('prepare-timeout');
+    if (CONFIG.autoRestart) scheduleRestart();
+  }, 20 * 60_000);
+  prepareDeadline.unref();
   try {
     const runtime = await ensureNodeRuntime();
     const bin = await ensureDsh(runtime);
@@ -606,7 +758,10 @@ async function startDsh() {
     state.internalPort = port;
     const heapMb = CONFIG.memLimitMb > 0 ? Math.max(512, Math.floor(CONFIG.memLimitMb * 0.75)) : 0;
     const nodeOptions = [ENV.NODE_OPTIONS || '', heapMb > 0 ? `--max-old-space-size=${heapMb}` : ''].filter(Boolean).join(' ');
-    const args = [bin, 'web', '--host', '127.0.0.1', '--port', String(port), '--no-open', ...CONFIG.dshExtraArgs];
+    const proxyArgs = CONFIG.publicHost
+      ? ['--public-url', `http://${CONFIG.publicHost}/`, '--trusted-host', CONFIG.publicHost]
+      : [];
+    const args = [bin, 'web', '--host', '127.0.0.1', '--port', String(port), '--no-open', ...proxyArgs, ...CONFIG.dshExtraArgs];
     const pathValue = [pnpm.binDir, runtime.pathDir, ENV.PATH || ''].filter(Boolean).join(IS_WIN ? ';' : ':');
     log(`starting dsh: node=${state.nodeVersion} (${runtime.nodeBin}) pnpm=${pnpm.binDir ?? state.pnpmVersion ?? 'system'} bin=${bin}`);
     const child = spawn(runtime.nodeBin, args, {
@@ -629,6 +784,7 @@ async function startDsh() {
     });
     state.child = child;
     state.pid = child.pid ?? null;
+    const targetPid = state.pid;
     state.startedAt = Date.now();
     state.readyAt = 0;
     state.exitCode = null;
@@ -649,6 +805,7 @@ async function startDsh() {
           } catch {
             state.token = null;
           }
+          if (state.token) state.lastToken = state.token;
           log(`launch token captured (${state.token ? 'ok' : 'missing'})`);
           if (state.token) announce();
         }
@@ -660,8 +817,10 @@ async function startDsh() {
       errBuf = lines.pop() ?? '';
       for (const line of lines) log(line, 'dsh:err');
     });
-    child.on('error', (error) => log(`spawn error: ${error.message}`, 'host:err'));
-    child.on('exit', (code, signal) => {
+    let finalized = false;
+    const finalizeExit = (code, signal, spawnError) => {
+      if (finalized) return;
+      finalized = true;
       if (outBuf.trim()) {
         log(outBuf, 'dsh');
         outBuf = '';
@@ -670,7 +829,7 @@ async function startDsh() {
         log(errBuf, 'dsh:err');
         errBuf = '';
       }
-      state.exitCode = code;
+      state.exitCode = code ?? null;
       state.pid = null;
       state.child = null;
       state.readyAt = 0;
@@ -678,16 +837,23 @@ async function startDsh() {
       state.phase = intentional ? 'idle' : 'crashed';
       state.token = null;
       state.announced = null;
-      log(`dsh exited code=${code} signal=${signal ?? 'none'} intentional=${intentional}`, 'host');
-      if (!intentional && !state.token && Date.now() - state.startedAt < 15000) {
+      log(`dsh ended code=${code} signal=${signal ?? 'none'} intentional=${intentional}${spawnError ? ` error=${spawnError}` : ''}`, 'host');
+      if (!intentional && Date.now() - state.startedAt < 15000) {
         log(
           'hint: dsh exited before printing its URL; Node >= 24.9.0 is required. The host auto-downloads Node 24 on Linux, or set DSH_NODE_BIN / use a Node 24 egg image.',
           'host:err',
         );
       }
-      writeLastExit(intentional ? 'dsh-stop' : 'dsh-crash', { code, signal });
+      writeLastExit(intentional ? 'dsh-stop' : 'dsh-crash', { code, signal, spawnError });
+      reapOrphans(targetPid);
       if (!intentional && CONFIG.autoRestart) scheduleRestart();
+    };
+    child.on('error', (error) => {
+      log(`spawn error: ${error.message}`, 'host:err');
+      finalizeExit(null, null, error.code || error.message);
     });
+    child.on('exit', (code, signal) => finalizeExit(code, signal));
+    child.on('close', (code, signal) => finalizeExit(code, signal));
 
     const deadline = Date.now() + 90_000;
     while (Date.now() < deadline && state.phase === 'starting') {
@@ -699,6 +865,12 @@ async function startDsh() {
       state.readyAt = Date.now();
       log(`dsh is listening on 127.0.0.1:${port}`);
       announce();
+      setTimeout(() => {
+        if (state.phase === 'ready' && state.restarts !== 0) {
+          state.restarts = 0;
+          log('stability window passed; auto-restart counter reset');
+        }
+      }, 10 * 60_000).unref();
       return;
     }
     if (state.phase === 'starting') {
@@ -710,10 +882,18 @@ async function startDsh() {
     state.phase = 'crashed';
     log(`start failed: ${error.message}`, 'host:err');
     if (CONFIG.autoRestart) scheduleRestart();
+  } finally {
+    clearTimeout(prepareDeadline);
   }
 }
 
 let restartTimer = null;
+function cancelRestart() {
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
+}
 function scheduleRestart() {
   if (restartTimer) return;
   if (state.restarts >= 5) {
@@ -747,49 +927,89 @@ function killTree(signal) {
   }
 }
 
-async function stopDsh(reason = 'manual') {
+function reapOrphans(pid) {
+  if (IS_WIN || !pid) return;
+  try {
+    const listing = spawnSync('ps', ['-o', 'pid=', '--ppid', String(pid)], { encoding: 'utf8', windowsHide: true });
+    const children = String(listing.stdout || '')
+      .split('\n')
+      .map((line) => Number.parseInt(line.trim(), 10))
+      .filter((value) => Number.isFinite(value) && value > 0);
+    for (const child of children) {
+      try {
+        process.kill(child, 'SIGKILL');
+      } catch {}
+    }
+  } catch {}
+}
+
+async function doStopDsh(reason) {
   const child = state.child;
   if (!child) {
     state.phase = 'idle';
+    state.stopping = false;
     return;
   }
   state.phase = 'stopping';
   state.stopping = true;
+  const targetPid = state.pid;
   log(`stopping dsh (${reason})`, 'host');
   const exited = new Promise((resolve) => child.once('exit', resolve));
   killTree('SIGTERM');
-  const timer = new Promise((resolve) => setTimeout(resolve, 8_000));
+  const timer = new Promise((resolve) => setTimeout(resolve, 5_000));
   await Promise.race([exited, timer]);
   if (state.child) {
-    log('dsh did not exit in 8s; sending SIGKILL', 'host');
+    log('dsh did not exit in 5s; sending SIGKILL', 'host');
     killTree('SIGKILL');
     await Promise.race([exited, new Promise((r) => setTimeout(r, 2_000))]);
+  }
+  reapOrphans(targetPid);
+  if (state.child) {
+    state.phase = 'stopping';
+    log('dsh still alive after SIGKILL; keeping phase=stopping so a late exit stays intentional', 'host:err');
+    return;
   }
   state.phase = 'idle';
   state.stopping = false;
 }
 
-async function restartDsh(reason) {
+let stoppingPromise = null;
+async function stopDsh(reason = 'manual') {
+  cancelRestart();
+  if (stoppingPromise) return stoppingPromise;
+  stoppingPromise = doStopDsh(reason).finally(() => {
+    stoppingPromise = null;
+  });
+  return stoppingPromise;
+}
+
+async function restartDsh(reason, budget = 'reset') {
   await stopDsh(reason);
-  state.restarts = 0;
+  if (budget === 'reset') state.restarts = 0;
   await startDsh();
 }
 
 function announce() {
+  const base = `http://<节点IP>:${CONFIG.publicPort}`;
+  const consoleToken = CONFIG.hostToken || state.token;
   if (!state.token) {
-    log(`打开: http://<节点IP>:${CONFIG.publicPort}/ (token 尚未就绪，见后续日志)`, 'host');
+    log(`打开: ${base}/ (token 尚未就绪，见后续日志)`, 'host');
     return;
   }
   if (state.announced === state.token) return;
   state.announced = state.token;
-  const base = `http://<节点IP>:${CONFIG.publicPort}`;
-  log(`打开: ${base}/?token=${state.token}`, 'host', { raw: true });
-  log(`控制台: ${base}/__host?token=${state.token}`, 'host', { raw: true });
+  // Secrets never reach the log file or the SSE buffer. They go to stdout only when
+  // PRINT_SECRETS=1, and always to web-url.txt / host-token (0600) for scripts.
+  log(`dsh ready · 入口: ${base}/ · 控制台: ${base}/__host （token 见 $DSH_HOME/host-token 与 web-url.txt）`, 'host');
+  if (CONFIG.printSecrets) {
+    console.log(`[host] 打开: ${base}/?token=${state.token}`);
+    console.log(`[host] 控制台: ${base}/__host?token=${consoleToken}`);
+  }
   const local = state.launchUrl || `${base}/?token=${state.token}`;
   fsp.writeFile(path.join(CONFIG.dshHome, 'web-url.txt'), `${local}\n`, { mode: 0o600 }).catch(() => {});
 }
 
-async function walkFiles(root, maxAgeMs, stats, depth = 0) {
+async function walkFiles(root, maxAgeMs, stats, depth = 0, skip = null) {
   if (depth > 8) return;
   let entries;
   try {
@@ -798,10 +1018,11 @@ async function walkFiles(root, maxAgeMs, stats, depth = 0) {
     return;
   }
   for (const entry of entries) {
+    if (skip && skip.includes(entry.name)) continue;
     const target = path.join(root, entry.name);
     if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) {
-      await walkFiles(target, maxAgeMs, stats, depth + 1);
+      await walkFiles(target, maxAgeMs, stats, depth + 1, skip);
       if (stats.removeEmptyDirs) {
         try {
           await fsp.rmdir(target);
@@ -810,7 +1031,8 @@ async function walkFiles(root, maxAgeMs, stats, depth = 0) {
     } else if (entry.isFile()) {
       try {
         const stat = await fsp.stat(target);
-        if (Date.now() - stat.mtimeMs > maxAgeMs) {
+        if (stats.countOnly) stats.bytes += stat.size;
+        else if (Date.now() - stat.mtimeMs > maxAgeMs) {
           await fsp.unlink(target);
           stats.files += 1;
           stats.bytes += stat.size;
@@ -839,7 +1061,7 @@ async function dirSizeMb(dir) {
 }
 
 async function dirSizeBytes(dir) {
-  const stats = { files: 0, bytes: 0, removeEmptyDirs: false };
+  const stats = { files: 0, bytes: 0, removeEmptyDirs: false, countOnly: true };
   await walkFiles(dir, Number.MAX_SAFE_INTEGER, stats);
   return stats.bytes;
 }
@@ -868,6 +1090,26 @@ async function pruneTopLevel(dir, patterns, maxAgeMs, stats) {
 async function pruneSubprocessSpill(stats) {
   const age = Math.max(1, CONFIG.subprocessMaxAgeMin) * 60_000;
   await pruneTopLevel(CONFIG.tmpDir, [/^dsh-subprocess-/, /^dsh-workspace-changes-/, /^dsh-ssh-/, /^dsh-spill/], age, stats);
+}
+
+async function pruneLooseFiles(dir, maxAgeMs, stats) {
+  let entries;
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const target = path.join(dir, entry.name);
+    try {
+      const stat = await fsp.stat(target);
+      if (Date.now() - stat.mtimeMs <= maxAgeMs) continue;
+      await fsp.unlink(target);
+      stats.files += 1;
+      stats.bytes += stat.size;
+    } catch {}
+  }
 }
 
 function dfRows(args) {
@@ -900,12 +1142,23 @@ async function dfOne(target) {
   };
 }
 
+async function statfsOne(target) {
+  try {
+    const stats = await fsp.statfs(target);
+    const blockSize = Number(stats.bsize) || 0;
+    const freeBlocks = Number(stats.bavail ?? stats.bfree) || 0;
+    const freeMb = blockSize && freeBlocks ? Math.round((blockSize * freeBlocks) / 1048576) : null;
+    return { target, freeMb, inodeFreePct: null };
+  } catch {
+    return null;
+  }
+}
+
 async function diskSample() {
-  if (IS_WIN) return [];
   const rows = [];
   for (const target of ['/', CONFIG.dshHome, CONFIG.tmpDir]) {
     try {
-      const row = await dfOne(target);
+      const row = IS_WIN ? await statfsOne(target) : (await dfOne(target)) || (await statfsOne(target));
       if (row) rows.push(row);
     } catch {}
   }
@@ -918,8 +1171,7 @@ async function runCleanup(reason = 'scheduled', aggressive = false) {
   const stats = { files: 0, bytes: 0, removeEmptyDirs: true, targets: [], npmCache: false };
   const targets = [
     { name: 'cache', dir: path.join(CONFIG.dshHome, 'cache'), ttl: CONFIG.cacheTtlH * hour },
-    { name: 'logs', dir: path.join(CONFIG.dshHome, 'logs'), ttl: CONFIG.logTtlH * hour },
-    { name: 'tmp', dir: CONFIG.tmpDir, ttl: CONFIG.tmpTtlH * hour },
+    { name: 'logs', dir: path.join(CONFIG.dshHome, 'logs'), ttl: CONFIG.logTtlH * hour, skip: [path.basename(CONFIG.logFile || ''), `${path.basename(CONFIG.logFile || '')}.1`] },
     { name: 'attachments/v1/tmp', dir: path.join(CONFIG.dshHome, 'attachments', 'v1', 'tmp'), ttl: CONFIG.tmpTtlH * hour },
     { name: 'session-purge-trash', dir: path.join(CONFIG.dshHome, 'session-purge-trash'), ttl: CONFIG.tmpTtlH * hour },
   ];
@@ -929,8 +1181,18 @@ async function runCleanup(reason = 'scheduled', aggressive = false) {
   for (const target of targets) {
     if (!target.ttl) continue;
     const before = stats.files;
-    await walkFiles(target.dir, Math.max(hour, target.ttl / factor), stats);
+    await walkFiles(target.dir, Math.max(hour, target.ttl / factor), stats, 0, target.skip);
     if (stats.files > before) stats.targets.push(target.name);
+  }
+  // tmp/ holds live session dirs (dsh-subprocess-*, dsh-workspace-changes-*): only whole
+  // stale directories go, never individual files inside a running session.
+  {
+    const before = stats.files;
+    const tmpTtl = Math.max(hour, CONFIG.tmpTtlH * hour / factor);
+    await pruneTopLevel(CONFIG.tmpDir, [/^dsh-subprocess-/, /^dsh-workspace-changes-/, /^dsh-ssh-/, /^dsh-spill/], tmpTtl, stats);
+    await pruneTopLevel(CONFIG.tmpDir, [/^\.tmp$/, /^\.tmpdir$/, /^\.staging-/], tmpTtl, stats);
+    await pruneLooseFiles(CONFIG.tmpDir, tmpTtl, stats);
+    if (stats.files > before) stats.targets.push('tmp');
   }
   const stale = { files: 0, bytes: 0, removeEmptyDirs: false };
   await pruneTopLevel(CONFIG.workspace, [/^\.tmp$/, /^\.tmpdir$/, /^\.staging-/], 60 * 60_000, stale);
@@ -1003,8 +1265,17 @@ function startGuards() {
     state.lastRssMb = rss;
     if (rss === null) return;
     if (CONFIG.memLimitMb > 0 && rss > CONFIG.memLimitMb * 0.95 && Date.now() - state.startedAt > 120_000) {
-      log(`memory guard: rss ${rss} MB exceeds ${CONFIG.memLimitMb} MB limit; restarting dsh`, 'guard');
-      restartDsh('memory-guard');
+      state.memoryRestarts += 1;
+      if (state.memoryRestarts > 3) {
+        log(
+          `memory guard: rss ${rss} MB over limit ${state.memoryRestarts} times; stopping instead of looping. Raise MEM_LIMIT_MB / panel memory.`,
+          'guard',
+        );
+        await stopDsh('memory-guard-limit');
+        return;
+      }
+      log(`memory guard: rss ${rss} MB exceeds ${CONFIG.memLimitMb} MB limit; restarting dsh (${state.memoryRestarts}/3)`, 'guard');
+      restartDsh('memory-guard', 'keep');
     }
   }, 30_000).unref();
 
@@ -1140,7 +1411,12 @@ function render(s) {
   if (s.entryUrl) { $('entry').href = s.entryUrl; $('entry').style.display = ''; } else { $('entry').style.display = 'none'; }
   if (s.lastCleanup) setMsg('上次清理: ' + s.lastCleanup.at + '，删除 ' + s.lastCleanup.files + ' 个文件 / ' + s.lastCleanup.mb + ' MB');
 }
-function refresh() { fetch('/__host/api/status').then(function (r) { return r.json(); }).then(render).catch(function () {}); }
+function refresh() {
+  fetch('/__host/api/status').then(function (r) {
+    if (r.status === 401) { location.reload(); return null; }
+    return r.json();
+  }).then(function (s) { if (s) render(s); }).catch(function () {});
+}
 function act(path) {
   setMsg('执行中...');
   fetch(path, { method: 'POST' }).then(function (r) { return r.json(); }).then(function (d) {
@@ -1190,30 +1466,32 @@ function statusPayload(req, authed) {
   const payload = {
     ok: true,
     phase: state.phase,
-    pid: state.pid,
-    internalPort: state.internalPort,
-    publicPort: CONFIG.publicPort,
     ready: state.phase === 'ready' || state.phase === 'running',
     uptimeSec: state.startedAt ? Math.round((Date.now() - state.startedAt) / 1000) : 0,
-    restarts: state.restarts,
-    exitCode: state.exitCode,
     memLimitMb: CONFIG.memLimitMb,
     diskLimitMb: CONFIG.diskLimitMb,
     diskLimitMode: CONFIG.diskLimitMb > 0 ? 'fixed' : 'auto',
     nodeVersion: state.nodeVersion,
-    pnpmVersion: state.pnpmVersion,
-    rssMb: state.lastRssMb,
-    dshHome: CONFIG.dshHome,
-    workspace: CONFIG.workspace,
-    lastCleanup: state.lastCleanup,
-    diskUsedMb: state.lastDiskMb,
-    tempUsedMb: state.lastTempMb,
-    freeMb: state.lastFreeMb,
-    disks: state.lastDisks ?? [],
-    tempWarnMb: CONFIG.tempWarnMb,
-    minFreeMb: CONFIG.minFreeMb,
   };
   if (authed) {
+    Object.assign(payload, {
+      pid: state.pid,
+      internalPort: state.internalPort,
+      publicPort: CONFIG.publicPort,
+      restarts: state.restarts,
+      exitCode: state.exitCode,
+      pnpmVersion: state.pnpmVersion,
+      rssMb: state.lastRssMb,
+      dshHome: CONFIG.dshHome,
+      workspace: CONFIG.workspace,
+      lastCleanup: state.lastCleanup,
+      diskUsedMb: state.lastDiskMb,
+      tempUsedMb: state.lastTempMb,
+      freeMb: state.lastFreeMb,
+      disks: state.lastDisks ?? [],
+      tempWarnMb: CONFIG.tempWarnMb,
+      minFreeMb: CONFIG.minFreeMb,
+    });
     payload.entryUrl = state.token ? `http://${host}/?token=${encodeURIComponent(state.token)}` : null;
     payload.controlUrl = state.token ? `http://${host}/__host?token=${encodeURIComponent(state.token)}` : null;
   }
@@ -1312,10 +1590,28 @@ function proxyHttp(req, res) {
     else res.destroy();
   });
   req.on('aborted', () => upstream.destroy());
+  res.on('close', () => {
+    if (!res.writableFinished) upstream.destroy();
+  });
   req.pipe(upstream);
 }
 
+function basicAuthOk(headers) {
+  if (!CONFIG.basicAuth) return true;
+  const expected = 'Basic ' + Buffer.from(CONFIG.basicAuth).toString('base64');
+  return String(headers.authorization || '') === expected;
+}
+
 function proxyUpgrade(req, socket, head) {
+  const pathname = String(req.url || '/').split('?')[0];
+  if (pathname === '/__host' || pathname.startsWith('/__host/')) {
+    socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    return;
+  }
+  if (!basicAuthOk(req.headers)) {
+    socket.end('HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="dsh"\r\n\r\n');
+    return;
+  }
   if (!state.internalPort) {
     socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
     return;
@@ -1326,7 +1622,9 @@ function proxyUpgrade(req, socket, head) {
       const name = req.rawHeaders[i];
       let value = req.rawHeaders[i + 1];
       const lower = name.toLowerCase();
-      if (lower === 'host') value = loopbackAuthority();
+      if (CONFIG.publicHost) {
+        if (lower.startsWith('x-forwarded-')) continue;
+      } else if (lower === 'host') value = loopbackAuthority();
       else if (lower === 'origin') value = `http://${loopbackAuthority()}`;
       else if (lower === 'referer') {
         try {
@@ -1346,10 +1644,44 @@ function proxyUpgrade(req, socket, head) {
   target.on('error', () => socket.destroy());
   socket.on('error', () => target.destroy());
   socket.on('close', () => target.destroy());
+
+  const idleMs = 30 * 60_000;
+  socket.setTimeout(idleMs, () => {
+    socket.destroy();
+    target.destroy();
+  });
+  target.setTimeout(idleMs, () => {
+    socket.destroy();
+    target.destroy();
+  });
+}
+
+function parseRequestUrl(req) {
+  const raw = req.url || '/';
+  try {
+    return new URL(raw, 'http://dsh.invalid');
+  } catch {
+    return null;
+  }
 }
 
 function handleRequest(req, res) {
-  const url = new URL(req.url || '/', 'http://dsh.invalid');
+  const url = parseRequestUrl(req);
+  if (!url) {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+    res.end('bad request');
+    return;
+  }
+  try {
+    routeRequest(req, res, url);
+  } catch (error) {
+    log(`request failed: ${error.message}`, 'host:err');
+    if (!res.headersSent) json(res, 500, { ok: false, error: 'internal error' });
+    else res.destroy();
+  }
+}
+
+function routeRequest(req, res, url) {
   if (url.pathname === '/__host/healthz') {
     return json(res, 200, { ok: true, phase: state.phase, ready: state.phase === 'ready' || state.phase === 'running' });
   }
@@ -1384,7 +1716,7 @@ async function shutdown(signal, extra = {}) {
   log(`shutdown requested (${signal})`, 'host');
   writeLastExit(`shutdown-${signal}`, extra);
   await stopDsh('shutdown');
-  process.exit(0);
+  process.exit(extra.fatal ? 1 : 0);
 }
 
 async function main() {
@@ -1405,6 +1737,7 @@ async function main() {
   );
 
   await fsp.mkdir(CONFIG.dshHome, { recursive: true });
+  loadHostToken();
   await fsp.mkdir(CONFIG.tmpDir, { recursive: true });
   await pruneTopLevel(CONFIG.workspace, [/^\.tmp$/, /^\.tmpdir$/, /^\.staging-/], 60 * 60_000, {
     files: 0,
@@ -1439,9 +1772,13 @@ async function main() {
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', (reason) => {
+    const text = reason instanceof Error ? reason.stack || reason.message : String(reason);
+    log(`unhandledRejection: ${text}`, 'host:err');
+  });
   process.on('uncaughtException', (error) => {
     log(`uncaught: ${error.stack || error.message}`, 'host:err');
-    shutdown('uncaughtException', { error: error.stack || error.message });
+    shutdown('uncaughtException', { error: error.stack || error.message, fatal: true });
   });
 
   let stdinBuffer = '';

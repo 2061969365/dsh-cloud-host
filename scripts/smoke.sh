@@ -35,13 +35,29 @@ for _ in $(seq 1 300); do
   grep -q "launch token captured (ok)" "$LOG" && break
   sleep 1
 done
-TOKEN="$(sed -n 's/.*打开: .*token=\([^& ]*\).*/\1/p' "$LOG" | tail -1)"
+
+for _ in $(seq 1 60); do
+  if [ -s "$DSH_HOME/host-token" ]; then break; fi
+  sleep 1
+done
+TOKEN="$(tr -d '\r\n' < "$DSH_HOME/host-token" 2>/dev/null)"
 test -n "$TOKEN"
-echo "token captured (len ${#TOKEN})"
+echo "console token captured from host-token file (len ${#TOKEN})"
+
+# The launch token is never printed; read it from the authenticated console API.
+for _ in $(seq 1 60); do
+  ENTRY="$(curl -s "$BASE/__host/api/status?token=$TOKEN" | sed -n 's/.*"entryUrl":"\([^"]*\)".*/\1/p')"
+  if [ -n "$ENTRY" ] && [ "$ENTRY" != "null" ]; then break; fi
+  sleep 2
+done
+test -n "$ENTRY" && [ "$ENTRY" != "null" ]
+DSH_TOKEN="$(printf '%s' "$ENTRY" | sed -n 's/.*[?&]token=\([^& ]*\).*/\1/p')"
+test -n "$DSH_TOKEN"
+echo "dsh token read from console api (len ${#DSH_TOKEN})"
 
 test "$(curl -s -o gate.html -w '%{http_code}' "$BASE/")" = "200"
 grep -q 'DSH 云小主机' gate.html
-if grep -q "$TOKEN" gate.html; then
+if grep -qF -- "$TOKEN" gate.html; then
   echo "public gate leaks the launch token"
   exit 1
 fi
@@ -49,11 +65,39 @@ test "$(curl -s "$BASE/__host" | grep -c '需要控制令牌')" -ge 1
 test "$(curl -s "$BASE/?token=wrong" | grep -c '令牌无效')" -ge 1
 echo "gate page ok (no token leak)"
 
-test "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/?token=$TOKEN")" = "303"
-curl -s -c jar -o /dev/null "$BASE/?token=$TOKEN"
+if grep -qF -- "$DSH_TOKEN" "$LOG"; then
+  echo "host.log leaks the launch token"
+  exit 1
+fi
+if grep -qF -- "$TOKEN" "$LOG"; then
+  echo "host.log leaks the console token"
+  exit 1
+fi
+echo "host.log masked ok"
+
+# Malformed requests must never kill the gateway.
+node scripts/malformed-probe.mjs 127.0.0.1 "$SERVER_PORT"
+sleep 1
+if ! kill -0 "$HOST_PID" 2>/dev/null; then
+  echo "host died on a malformed request"
+  tail -40 "$LOG"
+  exit 1
+fi
+curl -fsS "$BASE/__host/healthz" >/dev/null
+echo "malformed request resilience ok"
+
+test "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/?token=$DSH_TOKEN")" = "303"
+curl -s -c jar -o /dev/null "$BASE/?token=$DSH_TOKEN"
 curl -s -b jar -o index.html "$BASE/"
 grep -q 'base href="./"' index.html
 echo "token exchange + index ok"
+
+# The DSH token must not open the console; only the host token may.
+if curl -s "$BASE/__host?token=$DSH_TOKEN" | grep -q 'bstart'; then
+  echo "dsh token must not unlock the console"
+  exit 1
+fi
+echo "console auth separated ok"
 
 curl -s "$BASE/__host/api/status?token=$TOKEN" -o status.json
 node -e "
@@ -77,6 +121,7 @@ node scripts/ws-probe.mjs 127.0.0.1 "$SERVER_PORT"
 echo "websocket tunnel ok"
 
 curl -s -X POST "$BASE/__host/api/stop?token=$TOKEN" -o /dev/null
+sleep 2
 for _ in $(seq 1 20); do
   if ! curl -s --max-time 1 "http://127.0.0.1:$INTERNAL/" >/dev/null 2>&1; then break; fi
   sleep 1

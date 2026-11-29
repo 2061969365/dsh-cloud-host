@@ -10,7 +10,7 @@
     "smoke": "bash scripts/smoke.sh"
   },
   "engines": {
-    "node": ">=24.9.0"
+    "node": ">=20"
   },
   "dependencies": {
     "@deepseek-ai/dsh": "0.2.2-rc.5"
