@@ -503,7 +503,54 @@ async function ensurePnpm(runtime) {
     return { binDir: null, version: null };
   }
   log(`pnpm installed: ${localBin}`);
-  return { binDir, version: null };
+  const probe = spawnSync(localBin, ['--version'], { env: runtimeEnv(runtime), encoding: 'utf8', windowsHide: true, shell: IS_WIN });
+  return { binDir, version: String(probe.stdout || '').trim() || null };
+}
+
+function nativeMarkerPath(runtime, nodeVersion) {
+  return path.join(CONFIG.dshHome, 'runtimes', `.native-${nodeVersion}-${CONFIG.dshVersion}`.replace(/[^\w.-]/g, '_'));
+}
+
+function hasNativeBuilds() {
+  const modules = path.join(CONFIG.workspace, 'node_modules');
+  const probes = ['node-pty/build/Release/pty.node', 'node-pty/prebuilds', 'koffi/build'];
+  return probes.some((probe) => fs.existsSync(path.join(modules, probe)));
+}
+
+async function approveInstallScripts(npm, runtime) {
+  for (const args of [
+    [...npm.prefix, 'approve-scripts', '--all'],
+    [...npm.prefix, 'install-scripts', 'approve', '--all'],
+  ]) {
+    const result = await runCommand(npm.command, args, { cwd: CONFIG.workspace, env: runtimeEnv(runtime), tag: 'npm' });
+    if (result.code === 0) return true;
+  }
+  return false;
+}
+
+async function ensureNativeModules(runtime, nodeVersion) {
+  const marker = nativeMarkerPath(runtime, nodeVersion);
+  if (fs.existsSync(marker)) return;
+  const dshBin = await resolveDsh();
+  if (!dshBin) return;
+  const npm = npmInvocation(runtime);
+  if (!hasNativeBuilds()) {
+    log('native modules look missing (npm may have skipped install scripts); approving and rebuilding');
+    await approveInstallScripts(npm, runtime);
+  }
+  const rebuild = await runCommand(npm.command, [...npm.prefix, 'rebuild', '--prefix', CONFIG.workspace, '--no-audit', '--no-fund'], {
+    cwd: CONFIG.workspace,
+    env: runtimeEnv(runtime),
+    tag: 'npm',
+  });
+  if (rebuild.code !== 0) {
+    log('npm rebuild failed; DSH may still start if the missing module is optional', 'host:err');
+    return;
+  }
+  try {
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, `${new Date().toISOString()}\n`);
+  } catch {}
 }
 
 async function ensureDsh(runtime) {
@@ -524,6 +571,16 @@ async function ensureDsh(runtime) {
   if (result.code !== 0) {
     throw new Error(`npm install failed with code ${result.code}: ${result.err.trim().split('\n').slice(-6).join(' | ')}`);
   }
+  if (/allow-scripts|install scripts not yet covered/i.test(result.out + result.err) ) {
+    log('approving dependency install scripts so native modules build (npm 11/12 policy)', 'host');
+    await approveInstallScripts(npm, runtime);
+    const rebuild = await runCommand(npm.command, [...npm.prefix, 'rebuild', '--prefix', CONFIG.workspace, '--no-audit', '--no-fund'], {
+      cwd: CONFIG.workspace,
+      env: runtimeEnv(runtime),
+      tag: 'npm',
+    });
+    if (rebuild.code !== 0) log('npm rebuild after install failed; native modules may be missing', 'host:err');
+  }
   bin = await resolveDsh();
   if (!bin) throw new Error('npm install finished but @deepseek-ai/dsh/lib/bin.js was not found');
   return bin;
@@ -536,23 +593,15 @@ async function startDsh() {
   try {
     const runtime = await ensureNodeRuntime();
     const bin = await ensureDsh(runtime);
-    if (runtime.bootstrapped) {
-      try {
-        const npm = npmInvocation(runtime);
-        log('rebuilding native modules for the bootstrapped Node runtime');
-        await runCommand(npm.command, [...npm.prefix, 'rebuild', '--prefix', CONFIG.workspace, '--no-audit', '--no-fund'], {
-          cwd: CONFIG.workspace,
-          env: runtimeEnv(runtime),
-          tag: 'npm',
-        });
-      } catch (error) {
-        log(`npm rebuild failed: ${error.message}`, 'host:err');
-      }
-    }
     const pnpm = await ensurePnpm(runtime);
     const probe = spawnSync(runtime.nodeBin, ['-v'], { encoding: 'utf8', windowsHide: true });
     state.nodeVersion = String(probe.stdout || '').trim() || process.versions.node;
     state.pnpmVersion = pnpm.version;
+    try {
+      await ensureNativeModules(runtime, state.nodeVersion);
+    } catch (error) {
+      log(`native module preparation failed: ${error.message}`, 'host:err');
+    }
     const port = await pickInternalPort();
     state.internalPort = port;
     const heapMb = CONFIG.memLimitMb > 0 ? Math.max(512, Math.floor(CONFIG.memLimitMb * 0.75)) : 0;
